@@ -646,6 +646,13 @@ async function _submitInvoiceImpl(status) {
   let validationError = null;
   const gs = (key) => (window._appSettings || {})[key];
 
+  // Lignes dont la quantité est renseignée mais dont aucun produit n'a été
+  // résolu (recherche jamais sélectionnée, ou import de facture dont la
+  // ligne n'a pas encore été rattachée) — avant, ces lignes disparaissaient
+  // purement et simplement de la facture sans aucun avertissement. On les
+  // bloque désormais explicitement plutôt que de les ignorer en silence.
+  const unresolvedRows = [];
+
   document.querySelectorAll('.rx-item-row[id^="inv-item-"]').forEach(row => {
     const idx = row.id.replace('inv-item-', '');
     const hidden = document.getElementById(`inv-prod-${idx}`);
@@ -657,35 +664,49 @@ async function _submitInvoiceImpl(status) {
 
     const rowHT = qty * price;
 
-    if (hidden?.value) {
-      // ── Validations conditionnelles selon les Paramètres ──
-      if (status === 'validated') {
-        if (gs('purchase_expiry_required') !== 'false' && !expiryDate) {
-          validationError = "La date d'expiration est requise (paramètre Achats activé).";
-        }
-        if (gs('purchase_lot_required') === 'true' && !lotNumber) {
-          validationError = "Le N° de lot est requis (paramètre Achats activé).";
-        }
-        if (gs('purchase_saleprice_required') === 'true' && (!salePrice || salePrice <= 0)) {
-          validationError = "Le prix de vente est requis (paramètre Achats activé).";
-        }
-      }
+    if (!hidden?.value) {
       if (qty > 0) {
-        items.push({ 
-          productId: parseInt(hidden.value), 
-          productName: hidden.dataset?.name || '', 
-          quantity: qty, 
-          unitPrice: price, 
-          salePrice: salePrice,
-          tvaPct: 0,
-          tvaAmount: 0,
-          lotNumber, 
-          expiryDate,
-          total: rowHT
-        });
+        const typed = document.getElementById(`inv-search-${idx}`)?.value?.trim();
+        unresolvedRows.push(typed || `ligne ${Number(idx) + 1}`);
+      }
+      return;
+    }
+
+    // ── Validations conditionnelles selon les Paramètres ──
+    if (status === 'validated') {
+      if (gs('purchase_expiry_required') !== 'false' && !expiryDate) {
+        validationError = "La date d'expiration est requise (paramètre Achats activé).";
+      }
+      if (gs('purchase_lot_required') === 'true' && !lotNumber) {
+        validationError = "Le N° de lot est requis (paramètre Achats activé).";
+      }
+      if (gs('purchase_saleprice_required') === 'true' && (!salePrice || salePrice <= 0)) {
+        validationError = "Le prix de vente est requis (paramètre Achats activé).";
       }
     }
+    if (qty > 0) {
+      items.push({
+        productId: parseInt(hidden.value),
+        productName: hidden.dataset?.name || '',
+        quantity: qty,
+        unitPrice: price,
+        salePrice: salePrice,
+        tvaPct: 0,
+        tvaAmount: 0,
+        lotNumber,
+        expiryDate,
+        total: rowHT
+      });
+    }
   });
+
+  if (unresolvedRows.length) {
+    UI.toast(
+      `${unresolvedRows.length} ligne(s) n'ont pas de produit sélectionné (${unresolvedRows.slice(0, 3).join(', ')}${unresolvedRows.length > 3 ? '…' : ''}) — choisissez un produit dans la liste ou créez-le avant d'enregistrer, sinon ces lignes seraient perdues.`,
+      'error', 8000
+    );
+    return;
+  }
 
   if (validationError && status === 'validated') {
     UI.toast(validationError, 'error');
@@ -1131,88 +1152,119 @@ function exportSingleInvoiceCsv(invoiceId) {
   document.body.removeChild(link);
 }
 
+// Import flexible d'une facture fournisseur (CSV venant du logiciel du
+// fournisseur, pas d'OrdiveX — voir le moteur partagé _parseSupplierDeliveryCSV
+// dans suppliers.js). Aucune ligne ne doit disparaître silencieusement : une
+// ligne non reconnue reste visible avec un bouton "Créer ce produit" tant
+// qu'elle n'est pas résolue ; _submitInvoiceImpl refuse désormais de valider
+// une facture tant qu'il reste une ligne non résolue (voir plus bas).
 async function importInvoiceCsv(event) {
   const file = event.target.files?.[0];
   if (!file) return;
+  event.target.value = ''; // reset immédiat, avant tout traitement async
+  try {
+    if (file.size > 20 * 1024 * 1024) { UI.toast('Fichier trop volumineux (max 20 MB)', 'error'); return; }
+    const text = await _readFileSmartEncoding(file);
+    const parsed = _parseSupplierDeliveryCSV(text);
+    if (parsed.error) { UI.toast(parsed.error, 'error', 6000); return; }
 
-  const reader = new FileReader();
-  reader.onload = async (e) => {
-    const content = e.target.result;
-    const lines = content.split('\\n').filter(l => l.trim().length > 0);
-    if (lines.length < 2) { UI.toast('Fichier CSV invalide ou vide', 'error'); return; }
-
-    const sep = lines[0].includes(';') ? ';' : ',';
-    const headers = lines[0].split(sep).map(h => h.trim().toLowerCase());
-
-    const items = [];
     const products = window._invoicesProducts || (await DB.dbGetAll('products')).filter(p => p.status !== 'inactive');
-    
-    // Essayer d'identifier les colonnes
-    const idxProd = headers.findIndex(h => h.includes('produit') || h.includes('nom') || h.includes('article'));
-    const idxQty = headers.findIndex(h => h.includes('qte') || h.includes('quantit') || h.includes('qty'));
-    const idxPrice = headers.findIndex(h => h.includes('prix') || h.includes('price') || h.includes('achat'));
-    const idxLot = headers.findIndex(h => h.includes('lot'));
-    const idxExp = headers.findIndex(h => h.includes('exp') || h.includes('peremption') || h.includes('date'));
+    const lotsAll = await DB.dbGetAll('lots');
+    let matchedCount = 0, unresolvedCount = 0;
 
-    if (idxProd === -1 || idxQty === -1) {
-      UI.toast('Colonnes produit et quantité introuvables dans le CSV', 'error');
-      return;
+    await showNewInvoiceForm();
+
+    // Pré-remplissage pratique de l'en-tête (numéro de facture) — le
+    // fournisseur et la date restent à la charge du pharmacien : le champ
+    // "Etablissement" de ce type de CSV est un code interne au grossiste, pas
+    // une référence fiable vers un fournisseur OrdiveX.
+    if (parsed.meta.invoiceNumber) {
+      const invNumEl = document.querySelector('#invoice-form [name="invoiceNumber"]');
+      if (invNumEl && !invNumEl.value) invNumEl.value = parsed.meta.invoiceNumber;
     }
 
-    for (let i = 1; i < lines.length; i++) {
-      const cols = lines[i].split(sep).map(c => c.trim().replace(/^["']|["']$/g, ''));
-      if (cols.length < 2) continue;
+    const listEl = document.getElementById('invoice-items-list');
+    if (listEl) { listEl.innerHTML = ''; window._invoiceItemCounter = 0; }
 
-      const pName = cols[idxProd];
-      const qty = parseInt(cols[idxQty] || '0');
-      const price = parseFloat(cols[idxPrice] || '0');
-      const lot = idxLot !== -1 ? cols[idxLot] : '';
-      let exp = idxExp !== -1 ? cols[idxExp] : '';
-      
-      // Auto-match product
-      const match = products.find(p => p.name.toLowerCase() === pName.toLowerCase() || p.name.toLowerCase().includes(pName.toLowerCase()));
-      
-      items.push({
-        productId: match ? match.id : null,
-        productName: match ? match.name : pName,
-        quantity: qty,
-        unitPrice: price || (match?.purchasePrice || 0),
-        lotNumber: lot,
-        expiryDate: exp,
-      });
-    }
+    parsed.rows.forEach(row => {
+      if (!row.quantity || row.quantity <= 0) return; // rien de livré sur cette ligne
+      const product = _matchProductForImportRow(row, products);
+      addInvoiceItem();
+      const idx = window._invoiceItemCounter - 1;
+      const searchEl = document.getElementById(`inv-search-${idx}`);
+      const hiddenEl = document.getElementById(`inv-prod-${idx}`);
+      const qtyEl = document.getElementById(`inv-qty-${idx}`);
+      const priceEl = document.getElementById(`inv-price-${idx}`);
+      const salePriceEl = document.getElementById(`inv-sale-price-${idx}`);
+      const lotEl = document.getElementById(`inv-lot-${idx}`);
+      const expEl = document.getElementById(`inv-exp-${idx}`);
 
-    showNewInvoiceForm();
-    
-    // Remplir dynamiquement après un court délai pour laisser le temps au DOM de se créer
-    setTimeout(() => {
-      const listEl = document.getElementById('invoice-items-list');
-      if (listEl) {
-        listEl.innerHTML = '';
-        window._invoiceItemCounter = 0;
-        
-        items.forEach(item => {
-          addInvoiceItem();
-          const currentIdx = window._invoiceItemCounter - 1;
-          
-          if (item.productId) {
-            selectInvoiceProduct(currentIdx, item.productId, item.productName, item.unitPrice);
-          } else {
-            document.getElementById(`inv-search-${currentIdx}`).value = item.productName;
-          }
-          
-          document.getElementById(`inv-qty-${currentIdx}`).value = item.quantity;
-          document.getElementById(`inv-price-${currentIdx}`).value = item.unitPrice;
-          document.getElementById(`inv-lot-${currentIdx}`).value = item.lotNumber;
-          document.getElementById(`inv-exp-${currentIdx}`).value = item.expiryDate;
-        });
-        updateInvoiceTotal();
-        UI.toast(`Facture importée: ${items.length} lignes. Veuillez vérifier et compléter.`, 'success', 5000);
+      if (qtyEl) qtyEl.value = row.quantity;
+      if (priceEl) priceEl.value = row.unitPrice || (product ? product.purchasePrice : 0) || '';
+
+      if (product) {
+        matchedCount++;
+        if (searchEl) searchEl.value = product.name;
+        if (hiddenEl) { hiddenEl.value = product.id; hiddenEl.dataset.name = product.name; }
+        if (salePriceEl) salePriceEl.value = product.salePrice || '';
+        const activeLots = lotsAll.filter(l => Number(l.productId) === Number(product.id) && l.status === 'active' && l.lotNumber && l.expiryDate);
+        if (activeLots.length) {
+          activeLots.sort((a, b) => new Date(b.receiptDate || 0) - new Date(a.receiptDate || 0));
+          if (lotEl) lotEl.value = activeLots[0].lotNumber;
+          if (expEl) expEl.value = activeLots[0].expiryDate;
+        } else if (expEl && product.expiryDate) {
+          expEl.value = product.expiryDate;
+        }
+      } else {
+        unresolvedCount++;
+        if (searchEl) searchEl.value = row.name;
+        _attachCreateProductAction(idx, row);
       }
-    }, 500);
-  };
-  reader.readAsText(file);
-  event.target.value = ''; // reset
+    });
+
+    updateInvoiceTotal();
+    let msg = `Facture importée : ${matchedCount} ligne(s) reconnue(s) automatiquement.`;
+    if (unresolvedCount) msg += ` ${unresolvedCount} ligne(s) à résoudre (bouton « Créer ce produit » sur la ligne).`;
+    UI.toast(msg, unresolvedCount ? 'warning' : 'success', 7000);
+  } catch (err) {
+    UI.toast('Erreur import facture : ' + (err.message || err), 'error');
+  }
+}
+
+// Ajoute, à côté du champ produit d'une ligne de facture importée non
+// reconnue, un bouton permettant de créer la fiche produit manquante en un
+// clic plutôt que de laisser la ligne sans produit associé (ce qui la ferait
+// disparaître silencieusement à la validation — voir _submitInvoiceImpl).
+function _attachCreateProductAction(idx, row) {
+  const mainRow = document.querySelector(`#inv-item-${idx} .inv-item-main-row`);
+  const anchor = document.querySelector(`#inv-item-${idx} .form-group.flex-grow`);
+  if (!mainRow || !anchor) return;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'btn btn-xs btn-warning';
+  btn.id = `inv-create-prod-${idx}`;
+  btn.style.cssText = 'align-self:flex-end;margin-bottom:4px;white-space:nowrap';
+  btn.innerHTML = '<i data-lucide="plus-circle"></i> Créer ce produit';
+  btn.onclick = () => _createProductForInvoiceRow(idx, row);
+  anchor.insertAdjacentElement('afterend', btn);
+  if (window.lucide) lucide.createIcons();
+}
+
+async function _createProductForInvoiceRow(idx, row) {
+  try {
+    const created = await _quickCreateProductFromImportRow(row);
+    const hiddenEl = document.getElementById(`inv-prod-${idx}`);
+    const searchEl = document.getElementById(`inv-search-${idx}`);
+    const salePriceEl = document.getElementById(`inv-sale-price-${idx}`);
+    if (hiddenEl) { hiddenEl.value = created.id; hiddenEl.dataset.name = created.name; }
+    if (searchEl) searchEl.value = created.name;
+    if (salePriceEl && !salePriceEl.value) salePriceEl.value = created.salePrice || '';
+    window._invoicesProducts = (window._invoicesProducts || []).concat([created]);
+    document.getElementById(`inv-create-prod-${idx}`)?.remove();
+    UI.toast(`Produit « ${created.name} » créé — à vérifier dans le Catalogue (prix de vente, catégorie).`, 'info', 6000);
+  } catch (e) {
+    UI.toast('Erreur à la création du produit : ' + (e.message || e), 'error');
+  }
 }
 
 function printInvoicePDF(invoiceId) {

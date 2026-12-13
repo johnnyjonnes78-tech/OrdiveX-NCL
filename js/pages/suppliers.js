@@ -1268,6 +1268,7 @@ async function receiveOrder(orderId) {
     item._recvConform = '1';
   });
   window._recvOrderPage = 1;
+  window._currentReceiveUnresolved = [];
 
   UI.modal('<i data-lucide="package" class="modal-icon-inline"></i> Réception de Commande', `
     <div class="receive-form">
@@ -1277,12 +1278,17 @@ async function receiveOrder(orderId) {
       </div>
       <div class="info-box-small" style="margin-bottom:12px; display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap">
         <span><i data-lucide="info"></i> Scannez chaque article physiquement reçu (caméra ou scanner physique) pour incrémenter sa quantité reçue.</span>
-        <div style="display:flex; gap:8px">
+        <div style="display:flex; gap:8px; flex-wrap:wrap">
+          <label class="btn btn-sm btn-secondary" style="cursor:pointer; margin:0">
+            <i data-lucide="file-up"></i> Importer la facture (CSV)
+            <input type="file" accept=".csv,.txt" style="display:none" onchange="importReceiveInvoiceCSV(this.files[0])">
+          </label>
           <button type="button" class="btn btn-sm btn-secondary" onclick="resetReceiveQuantitiesToZero()">Remettre à 0 pour scanner</button>
           <button type="button" class="btn btn-sm btn-secondary" onclick="openReceiveCameraScan()"><i data-lucide="camera"></i> Scanner</button>
         </div>
       </div>
       <div id="receive-items-container"></div>
+      <div id="receive-unresolved-container"></div>
       <div class="form-group" style="margin-top:16px">
         <label>Observations</label>
         <textarea id="recv-note" class="form-control" rows="2" placeholder="Dommages, manquants, non-conformités..."></textarea>
@@ -1471,16 +1477,22 @@ function renderReceivePagination(page) {
 
   const itemsHTML = pageItems.map((item, localIdx) => {
     const idx = start + localIdx;
+    // La quantité reçue peut légitimement dépasser la quantité commandée
+    // (surplus fournisseur, ou ligne ajoutée depuis une facture importée qui
+    // n'était pas sur ce Bon de Commande) — le plafond du champ doit donc
+    // suivre la valeur réellement reçue, pas seulement la commande d'origine.
+    const recvMax = Math.max(Number(item.quantity) || 0, Number(item._recvQty) || 0);
     return `
     <div class="receive-item-row">
       <div class="receive-item-info">
         <strong>${item.productName}</strong>
         <span class="text-muted text-sm">Commandé : ${item.quantity}</span>
+        ${item._addedFromInvoice ? '<span class="badge badge-info" style="margin-left:6px" title="Absent du Bon de Commande d\'origine, ajouté depuis la facture importée">+ Ajouté depuis la facture</span>' : ''}
       </div>
       <div class="receive-item-fields" style="display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px;">
         <div class="form-group">
           <label>Qté reçue</label>
-          <input type="number" class="form-control" value="${item._recvQty}" min="0" max="${item.quantity}" onchange="window._currentReceiveOrder.items[${idx}]._recvQty = parseInt(this.value)||0">
+          <input type="number" class="form-control" value="${item._recvQty}" min="0" max="${recvMax}" onchange="window._currentReceiveOrder.items[${idx}]._recvQty = parseInt(this.value)||0">
         </div>
         <div class="form-group">
           <label>Prix achat (est.)</label>
@@ -1526,6 +1538,173 @@ function renderReceivePagination(page) {
   if (container) container.innerHTML = itemsHTML + navHTML;
 }
 
+// ── Import de la facture fournisseur (CSV) dans la réception en cours ──
+async function importReceiveInvoiceCSV(file) {
+  if (!file) return;
+  try {
+    if (file.size > 20 * 1024 * 1024) { UI.toast('Fichier trop volumineux (max 20 MB)', 'error'); return; }
+    const text = await _readFileSmartEncoding(file);
+    const parsed = _parseSupplierDeliveryCSV(text);
+    if (parsed.error) { UI.toast(parsed.error, 'error', 6000); return; }
+
+    const order = window._currentReceiveOrder;
+    if (!order) return;
+    const products = window._currentReceiveOrderProducts || (await DB.dbGetAll('products'));
+
+    let matchedCount = 0;
+    const stillUnresolved = [];
+
+    parsed.rows.forEach(row => {
+      if (!row.quantity || row.quantity <= 0) return; // rien de livré sur cette ligne — pas une erreur, juste rien à réceptionner
+      const product = _matchProductForImportRow(row, products);
+      const itemIdx = product
+        ? order.items.findIndex(it => Number(it.productId) === Number(product.id))
+        : -1;
+
+      if (product && itemIdx !== -1) {
+        // Article du Bon de Commande, reconnu : on assigne (pas on incrémente)
+        // pour que ré-importer le même fichier deux fois reste sans danger.
+        order.items[itemIdx]._recvQty = row.quantity;
+        if (row.unitPrice > 0) order.items[itemIdx]._recvPrice = row.unitPrice;
+        matchedCount++;
+      } else {
+        stillUnresolved.push({
+          code: row.code, name: row.name, quantity: row.quantity, unitPrice: row.unitPrice,
+          suggestedSalePrice: row.suggestedSalePrice,
+          matchedProductId: product ? product.id : null,
+          matchedProductName: product ? product.name : null,
+          reason: product ? 'not_in_order' : 'not_found',
+        });
+      }
+    });
+
+    window._currentReceiveUnresolved = stillUnresolved;
+    renderReceivePagination();
+    _renderReceiveUnresolvedLines();
+
+    // Pré-remplissage pratique des champs de facturation, si l'option est visible.
+    if (parsed.meta.invoiceNumber) {
+      const invNumEl = document.getElementById('recv-invoice-num');
+      const invCheckEl = document.getElementById('recv-create-invoice');
+      if (invNumEl && !invNumEl.value) invNumEl.value = parsed.meta.invoiceNumber;
+      if (invCheckEl && !invCheckEl.checked) { invCheckEl.checked = true; invCheckEl.dispatchEvent(new Event('change')); }
+    }
+    if (parsed.meta.date) {
+      const invDateEl = document.getElementById('recv-invoice-date');
+      if (invDateEl) { const d = _parseFlexibleDate(parsed.meta.date); if (d) invDateEl.value = d; }
+    }
+    const noteEl = document.getElementById('recv-note');
+    if (noteEl && !noteEl.value) noteEl.value = `Importé depuis facture CSV${parsed.meta.invoiceNumber ? ' ' + parsed.meta.invoiceNumber : ''}.`;
+
+    let msg = `${matchedCount} ligne(s) de la facture importée(s) automatiquement.`;
+    if (stillUnresolved.length) msg += ` ${stillUnresolved.length} ligne(s) à résoudre manuellement (voir ci-dessous).`;
+    UI.toast(msg, stillUnresolved.length ? 'warning' : 'success', 6000);
+  } catch (err) {
+    UI.toast('Erreur import facture : ' + (err.message || err), 'error');
+  }
+}
+window.importReceiveInvoiceCSV = importReceiveInvoiceCSV;
+
+function _parseFlexibleDate(s) {
+  if (!s) return null;
+  const m1 = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m1) return `${m1[1]}-${m1[2]}-${m1[3]}`;
+  const m2 = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
+  if (m2) return `${m2[3]}-${String(m2[2]).padStart(2, '0')}-${String(m2[1]).padStart(2, '0')}`;
+  return null;
+}
+
+function _renderReceiveUnresolvedLines() {
+  const container = document.getElementById('receive-unresolved-container');
+  if (!container) return;
+  const lines = window._currentReceiveUnresolved || [];
+  if (lines.length === 0) { container.innerHTML = ''; return; }
+
+  container.innerHTML = `
+    <div class="info-box-small" style="margin-top:12px; border-color:var(--warning,#f59e0b); background:var(--bg-warning-soft,#fff8e1)">
+      <strong><i data-lucide="alert-triangle"></i> ${lines.length} ligne(s) de la facture non intégrée(s) à cette réception</strong>
+      <p class="text-muted text-sm" style="margin:4px 0 10px">
+        Ces lignes n'ont pas pu être rattachées automatiquement à un article de ce Bon de Commande.
+        Associez-les à un produit existant ou créez le produit — sinon elles ne seront <strong>pas</strong> comptées dans la réception.
+      </p>
+      ${lines.map((l, i) => `
+        <div class="receive-item-row" style="background:var(--bg-card); border:1px solid var(--border); border-radius:8px; padding:10px; margin-bottom:8px;">
+          <div class="receive-item-info">
+            <strong>${l.name || l.code || 'Ligne inconnue'}</strong>
+            <span class="text-muted text-sm">Code : ${l.code || '—'} · Qté : ${l.quantity} · Prix : ${UI.formatCurrency(l.unitPrice || 0)}</span>
+            ${l.reason === 'not_in_order'
+              ? `<span class="text-muted text-sm">Produit trouvé au catalogue (« ${l.matchedProductName} ») mais absent de ce Bon de Commande.</span>`
+              : `<span class="text-muted text-sm">Aucun produit correspondant trouvé dans le catalogue.</span>`}
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:8px">
+            ${l.reason === 'not_in_order'
+              ? `<button type="button" class="btn btn-xs btn-primary" onclick="_resolveUnmatchedReceiveLine(${i}, 'use_existing')"><i data-lucide="plus"></i> Ajouter à la réception</button>`
+              : `<button type="button" class="btn btn-xs btn-primary" onclick="_resolveUnmatchedReceiveLine(${i}, 'create')"><i data-lucide="plus-circle"></i> Créer ce produit et l'ajouter</button>`}
+            <button type="button" class="btn btn-xs btn-ghost" onclick="_dismissUnmatchedReceiveLine(${i})">Ignorer cette ligne</button>
+          </div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+  if (window.lucide) lucide.createIcons();
+}
+
+function _dismissUnmatchedReceiveLine(i) {
+  (window._currentReceiveUnresolved || []).splice(i, 1);
+  _renderReceiveUnresolvedLines();
+}
+window._dismissUnmatchedReceiveLine = _dismissUnmatchedReceiveLine;
+
+async function _resolveUnmatchedReceiveLine(i, action) {
+  const line = (window._currentReceiveUnresolved || [])[i];
+  if (!line) return;
+  const order = window._currentReceiveOrder;
+  if (!order) return;
+
+  let productId, productName;
+  if (action === 'use_existing' && line.matchedProductId) {
+    productId = line.matchedProductId;
+    productName = line.matchedProductName;
+  } else {
+    try {
+      const created = await _quickCreateProductFromImportRow(line);
+      productId = created.id;
+      productName = created.name;
+      window._currentReceiveOrderProducts = (window._currentReceiveOrderProducts || []).concat([created]);
+      UI.toast(`Produit « ${productName} » créé — à vérifier dans le Catalogue (prix de vente, catégorie).`, 'info', 6000);
+    } catch (e) {
+      UI.toast('Erreur à la création du produit : ' + (e.message || e), 'error');
+      return;
+    }
+  }
+
+  // Évite un doublon si ce produit a déjà été ajouté par une autre ligne.
+  let itemIdx = order.items.findIndex(it => Number(it.productId) === Number(productId));
+  if (itemIdx === -1) {
+    order.items.push({
+      productId, productName,
+      quantity: line.quantity, // pas d'« ordered » réel pour une ligne absente du BC — alignée sur le reçu
+      unitPrice: line.unitPrice,
+      receivedQty: 0,
+      _recvQty: line.quantity,
+      _recvLot: `LOT-AUTO-${Date.now()}-${order.items.length}`,
+      _recvExpiry: '',
+      _recvPrice: line.unitPrice,
+      _recvSalePrice: line.suggestedSalePrice || 0,
+      _recvConform: '1',
+      _addedFromInvoice: true,
+    });
+  } else {
+    order.items[itemIdx]._recvQty = (Number(order.items[itemIdx]._recvQty) || 0) + line.quantity;
+    if (line.unitPrice > 0) order.items[itemIdx]._recvPrice = line.unitPrice;
+  }
+
+  window._currentReceiveUnresolved.splice(i, 1);
+  renderReceivePagination();
+  _renderReceiveUnresolvedLines();
+}
+window._resolveUnmatchedReceiveLine = _resolveUnmatchedReceiveLine;
+
 async function confirmReceiveOrder(orderId, btn) {
   return ActionGuard.run('receive-order-' + orderId, () => _confirmReceiveOrderImpl(orderId), btn, 'Traitement...');
 }
@@ -1555,6 +1734,18 @@ async function _confirmReceiveOrderImpl(orderId) {
   if (createInvoice && !invoiceNum) {
     UI.toast('Le numéro de facture est obligatoire pour générer la facture.', 'error');
     return;
+  }
+
+  // Aucune ligne de facture importée ne doit disparaître sans que le
+  // pharmacien en soit explicitement informé — on bloque la confirmation
+  // tant qu'il reste des lignes non résolues (ni associées, ni créées), sauf
+  // choix explicite de continuer quand même.
+  const unresolvedCount = (window._currentReceiveUnresolved || []).length;
+  if (unresolvedCount > 0) {
+    const proceed = await UI.confirm(
+      `${unresolvedCount} ligne(s) de la facture importée n'ont pas été intégrées à cette réception (ni associées à un produit existant, ni créées).\n\nSi vous continuez, elles seront ignorées et ne seront ni réceptionnées ni comptées dans la facture. Continuer quand même ?`
+    );
+    if (!proceed) return;
   }
 
   let hasNonConformity = false;
@@ -2247,6 +2438,194 @@ function _parseImportCSV(text) {
     }
     return Object.values(orderMap);
   } catch (e) { UI.toast('Erreur lecture CSV : ' + e.message, 'error'); return []; }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// IMPORT FLEXIBLE DE FACTURE / BON DE LIVRAISON FOURNISSEUR (CSV)
+// Partagé entre la réception de Bon de Commande (ci-dessus) et la création
+// de Facture Fournisseur (invoices.js). Le fichier vient du LOGICIEL DU
+// FOURNISSEUR (ex: extranet grossiste), pas d'OrdiveX : son format varie
+// d'un fournisseur à l'autre, donc les colonnes sont retrouvées par
+// synonymes d'en-tête plutôt que par position fixe. On ne retient que ce
+// que l'application gère réellement (produit, quantité, prix, date) — les
+// colonnes superflues (N° de ligne, codes-barres secondaires, etc.) sont
+// ignorées, pas stockées.
+// ═══════════════════════════════════════════════════════════════
+
+function _normalizeHeaderKey(h) {
+  return (h || '')
+    .normalize('NFD').replace(/[̀-ͯ]/g, '') // accents (forme decomposee NFD)
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, ''); // ne garde que lettres/chiffres
+}
+
+var _CSV_DELIVERY_HEADER_SYNONYMS = {
+  code: ['cipean13', 'cip', 'ean13', 'ean', 'codebarre', 'gencode', 'codeproduit', 'code'],
+  name: ['libelleduproduit', 'libelle', 'designation', 'produit', 'product', 'productname', 'nomduproduit', 'article'],
+  qtyDelivered: ['qtelivree', 'quantitelivree', 'qtylivree', 'delivered', 'qtyreceived', 'qtyrecue', 'qterecue', 'receivedqty'],
+  qtyOrdered: ['qtecommandee', 'quantitecommandee', 'qtyordered', 'quantite', 'qte', 'qty', 'quantity'],
+  unitPrice: ['prixdecession', 'prixdachat', 'prixachat', 'prixunitaire', 'unitprice', 'prixht', 'prix', 'price'],
+  suggestedSalePrice: ['prixpublic', 'prixdevente', 'prixvente', 'saleprice', 'pvc'],
+  invoiceNumber: ['nfacture', 'numerofacture', 'invoicenumber', 'facture'],
+  orderNumber: ['ncommande', 'numerocommande', 'ordernumber', 'bc'],
+  date: ['datefacture', 'datelivraison', 'date'],
+};
+
+// Beaucoup de logiciels fournisseurs sous Windows (grossistes français/
+// guinéens) exportent leurs factures en Windows-1252, pas en UTF-8. `file.text()`
+// suppose toujours de l'UTF-8 et corrompt alors silencieusement chaque lettre
+// accentuée (ex: "Qté commandée" → colonne non reconnue, quantité = 0) sans
+// qu'aucune erreur ne soit levée. Un fichier réellement en UTF-8 ne produit
+// jamais de caractère de remplacement U+FFFD au décodage ; sa présence trahit
+// un fichier Windows-1252 mal interprété, qu'on redécode alors correctement.
+async function _readFileSmartEncoding(file) {
+  const buf = await file.arrayBuffer();
+  const utf8 = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+  if (utf8.indexOf('�') === -1) return utf8;
+  try {
+    return new TextDecoder('windows-1252').decode(buf);
+  } catch (e) {
+    return utf8; // navigateur sans support windows-1252 (rare) : on garde l'UTF-8 plutôt que planter
+  }
+}
+
+function _detectCsvDelimiter(firstLine) {
+  var counts = {
+    ';': (firstLine.match(/;/g) || []).length,
+    ',': (firstLine.match(/,/g) || []).length,
+    '\t': (firstLine.match(/\t/g) || []).length,
+  };
+  var best = ';';
+  Object.keys(counts).forEach(function (sepKey) { if (counts[sepKey] > counts[best]) best = sepKey; });
+  return best;
+}
+
+function _resolveCsvColumns(normalizedHeaders) {
+  // Pour chaque champ canonique, on retient l'index de la PREMIÈRE colonne
+  // correspondante — indispensable ici car certains fournisseurs répètent
+  // plusieurs fois le même en-tête (ex: "CIP/EAN13" en colonne 4 ET en fin
+  // de ligne) : seule la première occurrence est le vrai code produit.
+  var cols = {};
+  Object.keys(_CSV_DELIVERY_HEADER_SYNONYMS).forEach(function (field) {
+    var syns = _CSV_DELIVERY_HEADER_SYNONYMS[field];
+    for (var i = 0; i < normalizedHeaders.length; i++) {
+      if (syns.indexOf(normalizedHeaders[i]) !== -1) { cols[field] = i; break; }
+    }
+  });
+  return cols;
+}
+
+function _parseSupplierDeliveryCSV(text) {
+  var result = { rows: [], meta: {}, error: null };
+  try {
+    var raw = (text || '').replace(/^﻿/, ''); // retire le BOM eventuel
+    var lines = raw.split(/\r?\n/).filter(function (l) { return l.trim(); });
+    if (lines.length < 2) { result.error = 'Le fichier doit contenir un en-tête et au moins une ligne de données.'; return result; }
+
+    var sep = _detectCsvDelimiter(lines[0]);
+    var rawHeaders = lines[0].split(sep).map(function (h) { return h.trim().replace(/^["']|["']$/g, ''); });
+    var headers = rawHeaders.map(_normalizeHeaderKey);
+    var cols = _resolveCsvColumns(headers);
+
+    if (cols.code === undefined && cols.name === undefined) {
+      result.error = 'Colonnes produit introuvables — ce fichier doit contenir au moins une colonne de désignation (ex: "Libellé du produit") ou un code (CIP/EAN13).';
+      return result;
+    }
+
+    for (var i = 1; i < lines.length; i++) {
+      var cells = lines[i].split(sep).map(function (c) { return c.trim().replace(/^["']|["']$/g, ''); });
+      if (cells.length < 2) continue;
+      var get = function (field) { return cols[field] !== undefined ? (cells[cols[field]] || '') : ''; };
+
+      var code = get('code').trim();
+      var name = get('name').trim();
+      if (!code && !name) continue;
+
+      var qtyDelivered = parseInt(get('qtyDelivered'), 10);
+      var qtyOrdered = parseInt(get('qtyOrdered'), 10);
+      var quantity = !isNaN(qtyDelivered) ? qtyDelivered : (!isNaN(qtyOrdered) ? qtyOrdered : NaN);
+      var unitPrice = parseFloat((get('unitPrice') || '').replace(',', '.'));
+      var suggestedSalePrice = parseFloat((get('suggestedSalePrice') || '').replace(',', '.'));
+
+      if (!result.meta.invoiceNumber) { var iv = get('invoiceNumber'); if (iv) result.meta.invoiceNumber = iv; }
+      if (!result.meta.orderNumber) { var on = get('orderNumber'); if (on) result.meta.orderNumber = on; }
+      if (!result.meta.date) { var dt = get('date'); if (dt) result.meta.date = dt; }
+
+      result.rows.push({
+        code: code,
+        name: name || code,
+        quantity: isNaN(quantity) ? 0 : Math.max(0, quantity),
+        unitPrice: isNaN(unitPrice) ? 0 : Math.max(0, unitPrice),
+        suggestedSalePrice: isNaN(suggestedSalePrice) ? 0 : Math.max(0, suggestedSalePrice),
+      });
+    }
+    if (result.rows.length === 0) result.error = 'Aucune ligne exploitable trouvée dans ce fichier (produit et quantité manquants sur toutes les lignes).';
+  } catch (e) {
+    result.error = 'Erreur de lecture du fichier : ' + (e.message || e);
+  }
+  return result;
+}
+
+function _matchProductForImportRow(row, products) {
+  var code = (row.code || '').trim().toUpperCase();
+  if (code) {
+    var byCode = products.find(function (p) {
+      return (p.code && String(p.code).trim().toUpperCase() === code) ||
+             (p.ean && String(p.ean).trim().toUpperCase() === code) ||
+             (p.cip && String(p.cip).trim().toUpperCase() === code);
+    });
+    if (byCode) return byCode;
+  }
+  var name = (row.name || '').trim().toLowerCase();
+  if (!name) return null;
+  var byName = products.find(function (p) { return (p.name || '').trim().toLowerCase() === name; });
+  if (byName) return byName;
+  return products.find(function (p) {
+    var pn = (p.name || '').trim().toLowerCase();
+    return pn && (pn.indexOf(name) !== -1 || name.indexOf(pn) !== -1);
+  }) || null;
+}
+
+// Crée une fiche produit minimale à partir d'une ligne de facture non
+// reconnue — plutôt que de la laisser disparaître de l'import. Le prix de
+// vente est estimé depuis le "Prix public" du fournisseur si présent, sinon
+// égal au prix d'achat (marge à 0, volontairement visible) : dans tous les
+// cas le produit est flagué par une alerte pour vérification par le
+// pharmacien, jamais silencieux.
+async function _quickCreateProductFromImportRow(row) {
+  var salePrice = row.suggestedSalePrice > 0 ? row.suggestedSalePrice : (row.unitPrice || 0);
+  var data = {
+    code: row.code || null,
+    name: UI.normalizeText(row.name || row.code || 'Produit importé'),
+    purchasePrice: row.unitPrice || 0,
+    salePrice: salePrice,
+    minStock: (typeof _defaultMinStock === 'function') ? _defaultMinStock() : 10,
+    requiresPrescription: false,
+    unit: 'boîte',
+    status: 'active',
+  };
+  var productId;
+  try {
+    productId = await DB.dbAdd('products', data);
+  } catch (e) {
+    if (data.code && (e.message || '').toLowerCase().includes('unique')) {
+      throw new Error(`Le code « ${data.code} » correspond déjà à un produit existant — ce produit n'a pas été reconnu automatiquement, probablement parce que son nom diffère. Associez-le manuellement plutôt que d'en créer un nouveau.`);
+    }
+    throw e;
+  }
+  try {
+    await DB.dbAdd('alerts', {
+      type: 'NEW_PRODUCT_FROM_IMPORT',
+      productId: productId,
+      productName: data.name,
+      message: `Produit « ${data.name} » créé automatiquement depuis un import de facture fournisseur — vérifiez son prix de vente, sa catégorie et ses informations avant la prochaine vente.`,
+      status: 'unread', date: Date.now(), priority: 'medium',
+    });
+  } catch (e) { /* non bloquant */ }
+  try { await DB.writeAudit('ADD_PRODUCT', 'products', productId, Object.assign({ source: 'import_csv_facture' }, data)); } catch (e) {}
+  window._allProducts = null;
+  window._invoicesProducts = null;
+  return Object.assign({ id: productId }, data);
 }
 
 window.exportSuppliersPDF = function() {
