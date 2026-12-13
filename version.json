@@ -1,5 +1,5 @@
 {
-  "version": "9.13.6",
-  "date": "2026-11-07",
-  "changelog": "v9.13.6 : Dossier Patient - texte superpose (label sur valeur) corrige dans les onglets Achats/Dettes/Ordonnances (code mort - un second mecanisme mobile en conflit avec le mecanisme global, supprime)."
+  "version": "9.13.7",
+  "date": "2026-12-13",
+  "changelog": "v9.13.7 : Import de facture fournisseur (CSV) ajoute sur la reception de Bon de Commande et sur Factures Fournisseurs - reconnaissance flexible des colonnes par synonymes, gestion de l'encodage Windows-1252 des fichiers grossistes, et creation de produit en un clic pour toute ligne non reconnue (plus aucune ligne ne disparait silencieusement). Fix : l'import CSV de Factures Fournisseurs etait casse (ne lisait jamais aucune ligne reelle) ; les lignes sans produit selectionne sont desormais bloquees a la validation au lieu d'etre ignorees en silence."
 }
