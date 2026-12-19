@@ -1,5 +1,5 @@
 {
-  "version": "9.13.8",
-  "date": "2026-12-18",
-  "changelog": "Stock et connexion hors ligne. Ruptures confirmées, références sans fiche, contrôle des postes et reprise après coupure. Migrations d’accès et de stock requises avant mise en service."
+  "version": "9.13.10",
+  "date": "2026-12-19",
+  "changelog": "Retour du clavier PIN et correction locale des écarts vérifiables avec sauvegarde de sécurité."
 }

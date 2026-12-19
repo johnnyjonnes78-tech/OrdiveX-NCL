@@ -4,7 +4,7 @@
  */
 
 const CACHE_PREFIX = 'pharma-cache-' + self.registration.scope + '-v';
-const CACHE_NAME = CACHE_PREFIX + '9.13.8';
+const CACHE_NAME = CACHE_PREFIX + '9.13.10';
 // Lot 5 hardening (F13) : dérivé de CACHE_NAME plutôt qu'une constante
 // séparée, pour ne pas ajouter un 3e endroit à synchroniser manuellement à
 // chaque version (déjà CACHE_NAME + index.html ?v= + version.json).
@@ -31,6 +31,7 @@ const ASSETS = [
   './js/db.js',
   './js/stock-ledger.js',
   './js/stock-sync.js',
+  './js/stock-repair.js',
   './js/auth.js',
   './js/ui.js',
   './js/sms.js',

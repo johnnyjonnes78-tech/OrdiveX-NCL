@@ -656,11 +656,28 @@ async function terminalStatus(client) {
     _lastSessionCheck = 0;
     throw new Error('Vérification du poste indisponible. Synchronisation suspendue, données locales conservées.');
   }
-  return { uid:data.uid, allowed:data.allowed, enforced:data.enforced, available:true };
+  return {uid:data.uid,allowed:data.allowed,enforced:data.enforced,available:true,
+    employeeLogin:data.employeeLogin===true,registered:data.registered===true,employeeId:data.employeeId};
 }
 
 async function _checkSyncAccess(sb) {
-  const status = await terminalStatus(sb);
+  let status = await terminalStatus(sb);
+  if (status.enforced && status.employeeLogin && !status.registered) {
+    const user = AppState.currentUser;
+    if (user && deferredEmployee?.user === user) {
+      await resumeEmployeeLogin(sb, status, deferredEmployee);
+      status = await terminalStatus(sb);
+    }
+    if (!user || user !== AppState.currentUser || !status.allowed || status.employeeId !== user.id ||
+        employeeGrant?.uid !== status.uid || employeeGrant?.user !== user) {
+      const message='Connexion employé nécessaire. Les opérations restent sur cette caisse.';
+      if (user && Date.now()-_lastTerminalWarning>60000) {
+        _lastTerminalWarning=Date.now();
+        window.UI?.toast?.(message,'warning',9000);
+      }
+      throw new Error(message);
+    }
+  }
   if (status.enforced && !status.allowed) {
     const message = 'Poste non autorisé. Synchronisation suspendue. Vérifiez le poste depuis l’écran de connexion.';
     if (Date.now() - _lastTerminalWarning > 60000) {
@@ -3545,7 +3562,163 @@ async function _recoverUsersFromLocalBackup() {
   return restoreAccounts(scope, saved.users, true);
 }
 
-async function loginUsers(username) {
+// Une session de caisse validée appartient au client et au compte courants.
+let employeeGrant = null;
+let deferredEmployee = null;
+
+// Le PIN est fourni par le clavier au terme de la connexion locale. La reprise
+// ne relit aucun identifiant dans une sauvegarde ou dans un autre projet.
+function completeEmployeeLogin(user, scope, pin) {
+  if (!user || user !== AppState.currentUser) return;
+  deferredEmployee = null;
+  if (employeeGrant?.id === user.id) employeeGrant.user = user;
+  else if (scope) deferredEmployee = { user, scope, pin };
+}
+
+async function resumeEmployeeLogin(remote, status, pending) {
+  if (!pending.request) {
+    pending.request = (async () => {
+      const { user, scope, pin } = pending;
+      const username = user.username.trim().toLowerCase();
+      try {
+        const result = await verifyEmployee(remote, status, scope, username, { password:user.password, pin }, pending);
+        if (result && pending === deferredEmployee && user === AppState.currentUser) {
+          deferredEmployee = null;
+          employeeGrant.user = user;
+          await window.Auth?.loadPermissions?.();
+        }
+      } catch (err) {
+        // Un refus définitif requiert une nouvelle connexion. Seule une panne
+        // de transport permet une nouvelle tentative automatique.
+        if (pending === deferredEmployee) deferredEmployee = null;
+      } finally {
+        pending.request = null;
+      }
+    })();
+  }
+  return pending.request;
+}
+
+function loginFailure(code) {
+  const error = new Error('Connexion du compte interrompue.');
+  error.loginCode = code;
+  return error;
+}
+
+async function endEmployeeAccess() {
+  deferredEmployee = null;
+  const grant = employeeGrant;
+  employeeGrant = null;
+  await revokeEmployeeGrant(grant);
+}
+
+async function revokeEmployeeGrant(grant) {
+  if (!grant || !navigator.onLine) return;
+  try {
+    await _withTimeout(grant.client.rpc('ordivex_employee_logout', {p_login_id:grant.loginId}), 3000);
+  } catch (_) { /* La session serveur a aussi une date limite. */ }
+}
+
+function cacheVerifiedEmployee(scope, account, pin, permissions) {
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction(['settings','users','syncQueue'],'readwrite',{durability:'strict'});
+    const settings=tx.objectStore('settings'), users=tx.objectStore('users');
+    const config=settings.getAll(), local=users.getAll();
+    const pending=tx.objectStore('syncQueue').index('status').getAll('pending');
+    let failure;
+    tx.onabort=()=>reject(failure || tx.error || loginFailure('local_storage'));
+    tx.oncomplete=()=>{
+      _invalidateCache('users');
+      _invalidateCache('settings');
+      invalidateLoginBackup();
+      resolve();
+    };
+    pending.onsuccess=()=>{
+      const name=account.username.trim().toLowerCase();
+      const same=local.result.find(u=>u.id===account.id);
+      const clash=local.result.some(u=>u.id!==account.id && String(u.username).trim().toLowerCase()===name);
+      const pinKey='pin_user_'+account.id;
+      const oldPin=config.result.find(s=>s.key===pinKey);
+      const permissionsKey='user_permissions_'+account.id;
+      const previous=config.result.find(s=>s.key===permissionsKey);
+      if (settingsProject(config.result)!==scope || clash ||
+          (same && same._synced===false) ||
+          (pin && oldPin?._synced===false && oldPin.value!==pin) ||
+          (previous?._synced===false && previous.value!==permissions) ||
+          pending.result.some(t=>t.type==='delete' && (
+            (t.storeName==='users' && t.recordId===account.id) ||
+            (t.storeName==='settings' && [pinKey,permissionsKey].includes(t.recordId))))) {
+        failure=loginFailure('account_conflict');
+        tx.abort();
+        return;
+      }
+      users.put({...same,...account});
+      if (pin && oldPin?._synced!==false) settings.put({key:pinKey,value:pin,_synced:true});
+      if (previous?._synced!==false) {
+        if (permissions!=null) settings.put({key:permissionsKey,value:permissions,_synced:true});
+        else if (previous) settings.delete(permissionsKey);
+      }
+    };
+  });
+}
+
+// Un refus explicite du serveur ne doit jamais être remplacé par un ancien
+// mot de passe local. La connexion hors ligne reste disponible en cas de coupure.
+async function employeeLogin(scope, username, proof) {
+  let timer, remote;
+  try {
+    remote=await Promise.race([getSupabaseClient(),new Promise(resolve=>{
+      timer=setTimeout(()=>resolve(null),4500);
+    })]);
+  } finally { clearTimeout(timer); }
+  if (!remote) return null;
+  const status=await terminalStatus(remote);
+  if (!status.enforced || !status.employeeLogin || status.registered) {
+    proof.scope=null;
+    return null;
+  }
+  return verifyEmployee(remote,status,scope,username,proof);
+}
+
+async function verifyEmployee(remote,status,scope,username,proof,pending) {
+  if (!/^https:\/\/[a-z0-9]{20}\.supabase\.co$/.test(scope) ||
+      String(remote.supabaseUrl||'').replace(/\/+$/,'')!==scope) {
+    throw loginFailure('employee_service');
+  }
+  const {data,error}=await _withTimeout(remote.rpc('ordivex_employee_login',{
+    p_username:username,p_password:proof.password,p_pin:proof.pin || null
+  }),8000);
+  if (error) {
+    if (error.code==='TIMEOUT' || /failed to fetch|networkerror|load failed/i.test(error.message||'')) return null;
+    throw loginFailure('employee_service');
+  }
+  if (data?.status!=='ok') {
+    const reason={pin_required:'pin_required',denied:'invalid_credentials',limited:'rate_limited'}[data?.status];
+    throw loginFailure(reason||'employee_service');
+  }
+  const row=data.account;
+  if (!data.loginId || !Number.isSafeInteger(row?.id) || row.active!==true || !row.role ||
+      typeof row.username!=='string' || row.username.trim().toLowerCase()!==username ||
+      (data.pinVerified && !proof.pin)) throw loginFailure('employee_service');
+  const account={...row,password:proof.password,_synced:true,_updatedAt:row.updatedAt};
+  const grant={client:remote,uid:status.uid,loginId:data.loginId,id:row.id};
+  const stale=()=>pending && (pending!==deferredEmployee || pending.user!==AppState.currentUser ||
+    pending.user.id!==row.id || pending.user.role!==row.role);
+  try {
+    if (stale()) throw loginFailure('account_conflict');
+    await cacheVerifiedEmployee(scope,account,data.pinVerified?proof.pin:null,data.permissions);
+    if (stale()) throw loginFailure('account_conflict');
+  } catch (err) {
+    await revokeEmployeeGrant(grant);
+    throw err.loginCode ? err : loginFailure('local_storage');
+  }
+  employeeGrant=grant;
+  proof.pinVerified=data.pinVerified===true;
+  proof.employee=true;
+  return [account];
+}
+
+async function loginUsers(username, proof) {
   let state;
   try {
     state = await readSnapshot(['users', 'settings']);
@@ -3557,6 +3730,17 @@ async function loginUsers(username) {
   const scope = accountScope(state.settings);
   const matches = row => String(row.username || '').trim().toLowerCase() === username;
   let authoritative = false;
+  if (proof) proof.scope=scope && !scope.startsWith('local/') ? scope : null;
+  if (proof?.scope && navigator.onLine) {
+    try {
+      const verified=await employeeLogin(scope,username,proof);
+      if (verified) return verified;
+    } catch (err) {
+      if (err.loginCode) throw err;
+      // Le réseau peut disparaître avant le diagnostic du poste.
+      if (!state.users.some(matches)) throw loginFailure('employee_service');
+    }
+  }
   if (!state.users.some(matches) && navigator.onLine && scope && !scope.startsWith('local/')) {
     // Ne pas attendre les produits et l'historique au démarrage du poste.
     let timer, reply;
@@ -3846,7 +4030,7 @@ async function checkStorageHealth() {
   }
 }
 
-const _DBExports = { initDB, configureSupabase, loginUsers, terminalStatus, readSnapshot, dbAdd, dbPut, dbBulkPut, dbTransactionBulk, dbGet, dbGetAll, dbGetRecent, dbGetByKey, dbSearchProducts, dbCountProducts, dbDelete, dbCount, dbStockValue, writeAudit, seedDemoData, syncToSupabase, pullFromSupabase, _internalSyncToSupabase, _internalPullFromSupabase, resetSupabaseClient, forceSyncAll, trackInstallation, getSupabaseClient, STORES, AppState, doBackup, startAutoBackup, startAutoPull, autoBackupToStorage, restoreFromBackup, _recoverUsersFromLocalBackup, _generateSyncSafeId, detectOrphanSales, checkStorageHealth };
+const _DBExports = { initDB, configureSupabase, loginUsers, completeEmployeeLogin, endEmployeeAccess, terminalStatus, readSnapshot, dbAdd, dbPut, dbBulkPut, dbTransactionBulk, dbGet, dbGetAll, dbGetRecent, dbGetByKey, dbSearchProducts, dbCountProducts, dbDelete, dbCount, dbStockValue, writeAudit, seedDemoData, syncToSupabase, pullFromSupabase, _internalSyncToSupabase, _internalPullFromSupabase, resetSupabaseClient, forceSyncAll, trackInstallation, getSupabaseClient, STORES, AppState, doBackup, startAutoBackup, startAutoPull, autoBackupToStorage, restoreFromBackup, _recoverUsersFromLocalBackup, _generateSyncSafeId, detectOrphanSales, checkStorageHealth };
 Object.defineProperty(_DBExports, '_isPulling', { get: () => _isPulling });
 Object.defineProperty(_DBExports, '_isSystemOp', { get: () => _isSystemOp, set: (v) => { _isSystemOp = !!v; } });
 // Lot 6 hardening : expose la dernière erreur IndexedDB classifiée (voir

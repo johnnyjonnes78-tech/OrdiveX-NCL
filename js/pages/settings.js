@@ -127,8 +127,10 @@ async function showTerminalStatus(button) {
     const status = await DB.terminalStatus();
     const state = !status.available ? 'Registre des postes absent de ce projet.'
       : !status.enforced ? (status.allowed ? 'Poste enregistré. Contrôle en attente d’activation.' : 'Poste à enregistrer avant activation du contrôle.')
-      : status.allowed ? 'Poste autorisé à synchroniser.' : 'Poste non autorisé. Contactez l’administrateur de la pharmacie.';
-    area.textContent = state + ' Identifiant du poste ' + status.uid;
+      : status.employeeLogin && !status.registered
+        ? (status.allowed ? 'Compte employé autorisé à synchroniser.' : 'Connectez-vous avec votre compte OrdiveX pour synchroniser ce poste.')
+        : status.allowed ? 'Poste autorisé à synchroniser.' : 'Poste non autorisé. Contactez l’administrateur de la pharmacie.';
+    area.textContent = state + (status.employeeLogin && !status.registered ? '' : ' Identifiant du poste ' + status.uid);
   } catch (error) {
     area.textContent = 'Vérification impossible. Rétablissez la connexion sans effacer les données de ce poste.';
   } finally { button.disabled = false; }
@@ -147,12 +149,17 @@ async function handleLogin(event) {
   const btn = document.getElementById('login-submit');
   const errEl = document.getElementById('login-error');
 
+  if (btn.disabled || document.getElementById('pin-gate-overlay')) return;
   btn.disabled = true;
   btn.textContent = 'Connexion...';
   errEl.style.display = 'none';
 
   try {
-    const user = await Auth.login(username, password);
+    let user = await Auth.login(username, password);
+    if (!user && Auth.lastLoginError === 'pin_required') {
+      user = await _pinKeyboard(username, pin => Auth.login(username, password, pin, true));
+      if (!user && !Auth.lastLoginError) return;
+    }
     if (user) {
       document.getElementById('app-sidebar')?.style.removeProperty('display');
       document.getElementById('app-topbar')?.style.removeProperty('display');
@@ -167,17 +174,23 @@ async function handleLogin(event) {
       if (window.updatePharmacyDisplay) await updatePharmacyDisplay();
       if (window.initSupportWidget) initSupportWidget();
 
-      // --- PIN POST-LOGIN ---
-      await _showPinGate(user);
+      if (Auth.pinVerified) _finishLogin(user);
+      else await _showPinGate(user);
     } else {
-      if (window.Auth?.lastLoginError === 'local_storage') {
+      if (Auth.lastLoginError === 'rate_limited') {
+        errEl.textContent='Trop de tentatives. Réessayez dans cinq minutes.';
+      } else if (Auth.lastLoginError === 'account_conflict') {
+        errEl.textContent='Une modification locale de ce compte est en attente. Conservez les données de la caisse et contactez votre administrateur.';
+      } else if (Auth.lastLoginError === 'employee_service') {
+        errEl.textContent='Connexion à la pharmacie indisponible. Vérifiez le réseau et la configuration du projet.';
+      } else if (window.Auth?.lastLoginError === 'local_storage') {
         errEl.textContent = "Stockage du poste inaccessible. Vérifiez l’espace libre et relancez l’application sans effacer ses données.";
       } else if (window.Auth?.lastLoginError === 'no_local_users') {
         errEl.textContent = "Aucun compte récupérable sur ce poste. Rétablissez la connexion puis vérifiez l’accès du poste sans effacer ses données.";
       } else if (window.Auth?.lastLoginError === 'inactive') {
         errEl.textContent = 'Ce compte a été désactivé. Contactez votre administrateur.';
       } else {
-        errEl.textContent = 'Identifiant ou mot de passe incorrect';
+        errEl.textContent = 'Identifiant, mot de passe ou PIN incorrect';
       }
       errEl.style.display = 'block';
     }
@@ -328,16 +341,30 @@ async function _showPinGate(user) {
   const settings = await DB.dbGetAll('settings');
   let savedPin = settings.find(s => s.key === pinKey)?.value;
 
+  if (Auth.employeeLogin && (!savedPin || savedPin === '0000')) {
+    _promptSetPin(user, true, pin => _finishLogin(user, pin));
+    return;
+  }
+
   // If no PIN set yet, auto-create default 0000
   if (!savedPin) {
     savedPin = '0000';
     await DB.dbPut('settings', { key: pinKey, value: '0000', updatedAt: Date.now() });
   }
 
-  // Show PIN verification screen
-  return new Promise((resolve) => {
-    const firstName = (user.name || user.username || 'U').split(' ')[0];
-    const initials = firstName.charAt(0).toUpperCase();
+  const valid = await _pinKeyboard(user.name || user.username, pin => pin === savedPin);
+  if (!valid) return Auth.logout();
+  _finishLogin(user, savedPin);
+  if (savedPin === '0000') {
+    setTimeout(() => { if (user === DB.AppState.currentUser) _promptSetPin(user, true); }, 800);
+  }
+}
+
+// Même écran pour le compte local et pour le PIN vérifié à distance.
+function _pinKeyboard(name, verify) {
+  return new Promise(resolve => {
+    const firstName = String(name || '').trim().split(/\s+/)[0] || 'U';
+    let checking = false, closed = false;
     let attempts = 0;
     const MAX_ATTEMPTS = 5;
     let currentPin = '';
@@ -346,8 +373,8 @@ async function _showPinGate(user) {
     overlay.id = 'pin-gate-overlay';
     overlay.innerHTML = `
       <div class="pin-gate-box">
-        <div class="pin-gate-avatar">${initials}</div>
-        <div class="pin-gate-name">${firstName}</div>
+        <div class="pin-gate-avatar"></div>
+        <div class="pin-gate-name"></div>
         <div class="pin-gate-subtitle">Entrez votre code PIN</div>
         <div class="pin-gate-dots" id="pin-gate-dots">
           <span class="pin-dot"></span>
@@ -373,6 +400,12 @@ async function _showPinGate(user) {
         <button id="pin-gate-logout" class="pin-gate-logout">Changer d'utilisateur</button>
       </div>
     `;
+    overlay.querySelector('.pin-gate-avatar').textContent = firstName.charAt(0).toUpperCase();
+    overlay.querySelector('.pin-gate-name').textContent = firstName;
+    overlay.setAttribute('role','dialog');
+    overlay.setAttribute('aria-modal','true');
+    overlay.setAttribute('aria-label','Entrez votre code PIN');
+    document.activeElement?.blur();
     document.body.appendChild(overlay);
     requestAnimationFrame(() => overlay.classList.add('visible'));
 
@@ -391,89 +424,81 @@ async function _showPinGate(user) {
       setTimeout(() => dotsWrap.classList.remove('shake'), 500);
     }
 
-    async function checkPin() {
-      if (currentPin === savedPin) {
-        // Success
-        dots.forEach(d => d.classList.add('success'));
-        setTimeout(() => {
-          overlay.classList.remove('visible');
-          setTimeout(() => overlay.remove(), 300);
-          _finishLogin(user);
-          // If default PIN 0000, force user to change it
-          if (savedPin === '0000') {
-            setTimeout(() => _promptSetPin(user, true), 800);
-          }
-          resolve();
-        }, 400);
-      } else {
-        attempts++;
-        if (attempts >= MAX_ATTEMPTS) {
-          errEl.textContent = 'Trop de tentatives. Reconnectez-vous.';
-          setTimeout(() => {
-            overlay.remove();
-            if (window.Auth?.logout) Auth.logout();
-          }, 1500);
-          return;
-        }
-        errEl.textContent = 'Code PIN incorrect (' + (MAX_ATTEMPTS - attempts) + ' essais restants)';
-        shakeDots();
-        currentPin = '';
-        setTimeout(updateDots, 500);
-      }
+    errEl.setAttribute('role', 'status');
+    function close(value) {
+      if (closed) return;
+      closed = true;
+      currentPin = '';
+      document.removeEventListener('keydown', handleKey, true);
+      overlay.remove();
+      resolve(value);
     }
-
-    numpad.addEventListener('click', (e) => {
-      const btn = e.target.closest('.pin-num');
-      if (!btn) return;
-      const n = btn.dataset.n;
-      errEl.textContent = '';
-
-      if (n === 'clear') {
-        currentPin = '';
-        updateDots();
-      } else if (n === 'back') {
-        currentPin = currentPin.slice(0, -1);
-        updateDots();
-      } else {
-        if (currentPin.length < 4) {
-          currentPin += n;
-          updateDots();
-          if (currentPin.length === 4) {
-            setTimeout(checkPin, 200);
-          }
-        }
-      }
-    });
-
-    // Keyboard support
-    document.addEventListener('keydown', function _pinKeyHandler(e) {
-      if (!document.getElementById('pin-gate-overlay')) {
-        document.removeEventListener('keydown', _pinKeyHandler);
+    function cancel() {
+      if (checking || closed) return;
+      Auth.lastLoginError = null;
+      const field = document.getElementById('login-password');
+      if (field) field.value = '';
+      close(null);
+    }
+    async function checkPin() {
+      checking = true;
+      logoutBtn.disabled = true;
+      errEl.textContent = 'Vérification…';
+      let result;
+      try { result = await verify(currentPin); }
+      catch { Auth.lastLoginError = 'employee_service'; return close(null); }
+      if (result) {
+        errEl.textContent = '';
+        dots.forEach(dot => dot.classList.add('success'));
+        setTimeout(() => close(result), 350);
         return;
       }
-      if (e.key >= '0' && e.key <= '9' && currentPin.length < 4) {
-        currentPin += e.key;
-        updateDots();
-        errEl.textContent = '';
-        if (currentPin.length === 4) setTimeout(checkPin, 200);
-      } else if (e.key === 'Backspace') {
-        currentPin = currentPin.slice(0, -1);
-        updateDots();
-      } else if (e.key === 'Escape') {
-        currentPin = '';
-        updateDots();
+      if (Auth.lastLoginError && Auth.lastLoginError !== 'invalid_credentials') return close(null);
+      attempts++;
+      shakeDots();
+      currentPin = '';
+      updateDots();
+      if (attempts >= MAX_ATTEMPTS) {
+        errEl.textContent = 'Trop de tentatives. Reconnectez-vous.';
+        setTimeout(() => close(null), 1400);
+        return;
       }
-    });
+      errEl.textContent = 'Code PIN incorrect (' + (MAX_ATTEMPTS - attempts) + ' essais restants)';
+      checking = false;
+      logoutBtn.disabled = false;
+    }
 
-    logoutBtn.addEventListener('click', () => {
-      overlay.remove();
-      if (window.Auth?.logout) Auth.logout();
-      else window.location.reload();
-    });
+    function enter(key) {
+      if (checking || closed) return;
+      errEl.textContent = '';
+      if (key === 'clear') currentPin = '';
+      else if (key === 'back') currentPin = currentPin.slice(0, -1);
+      else if (/^[0-9]$/.test(key)) currentPin += key;
+      updateDots();
+      if (currentPin.length === 4) checkPin();
+    }
+    function handleKey(event) {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const key = event.key;
+      if (!/^[0-9]$/.test(key) && !['Escape','Backspace','Enter'].includes(key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      if (key === 'Enter') document.activeElement?.closest('#pin-gate-overlay button')?.click();
+      else enter(key === 'Escape' ? 'clear' : key === 'Backspace' ? 'back' : key);
+    }
+    numpad.addEventListener('click', e => enter(e.target.closest('.pin-num')?.dataset.n));
+    document.addEventListener('keydown', handleKey, true);
+    logoutBtn.addEventListener('click', cancel);
   });
 }
 
-function _finishLogin(user) {
+function _finishLogin(user, pin) {
+  if (!user || user !== DB.AppState.currentUser) return;
+  DB.completeEmployeeLogin(user, Auth.loginScope, pin);
+  // La première connexion récupère le catalogue. Les suivantes reprennent au dernier envoi.
+  window.NM?.requestPull?.();
+  window.NM?.requestSync?.();
   _showLoginSuccessSplash(() => {
     Router.navigate('dashboard');
     UI.toast('Bienvenue, ' + (user.name || user.username) + ' !', 'success');
@@ -509,11 +534,11 @@ function _showLoginSuccessSplash(onDone) {
   }, 750);
 }
 
-function _promptSetPin(user, mandatory) {
+function _promptSetPin(user, mandatory, onSaved) {
   const pinKey = 'pin_user_' + user.id;
-  const titleText = mandatory ? 'Changez votre code PIN par defaut' : 'Configurer votre code PIN';
+  const titleText = mandatory ? 'Choisissez votre code PIN' : 'Configurer votre code PIN';
   const descText = mandatory
-    ? 'Votre PIN est actuellement 0000. Pour la securite de votre pharmacie, vous devez le changer maintenant.'
+    ? 'Définissez un code personnel à quatre chiffres pour terminer la configuration.'
     : 'Pour renforcer la securite, definissez un code PIN a 4 chiffres. Il sera demande apres chaque connexion.';
   const modalEl = UI.modal(titleText,
     '<p style="margin-bottom:16px;color:var(--text-muted)">' + descText + '</p>' +
@@ -564,9 +589,14 @@ function _promptSetPin(user, mandatory) {
           if (errEl) errEl.textContent = 'Le code 0000 n\'est pas autorise. Choisissez un autre PIN.';
           return;
         }
-        await DB.dbPut('settings', { key: pinKey, value: pin, updatedAt: Date.now() });
+        if (user !== DB.AppState.currentUser) return;
+        if (!await DB.dbPut('settings', { key: pinKey, value: pin, updatedAt: Date.now() })) {
+          if (errEl) errEl.textContent = 'PIN non enregistré. Vérifiez le stockage du poste.';
+          return;
+        }
         UI.closeModal();
-        UI.toast('Code PIN enregistre avec succes', 'success');
+        UI.toast('Code PIN enregistré', 'success');
+        onSaved?.(pin);
       });
     }
   }, 300);
@@ -980,6 +1010,7 @@ async function renderSettings(container) {
             </div>
             <div style="margin-top:12px;display:flex;flex-direction:column;gap:8px">
               <button type="button" class="btn btn-sm btn-secondary" onclick="showLocalStockCheck(this)">Contrôler le stock de cette caisse</button>
+              ${Auth.can('stock_adjust') ? '<button type="button" class="btn btn-sm btn-secondary" onclick="StockRepair.open(this)">Corriger les écarts</button>' : ''}
               <button class="btn btn-sm btn-primary" onclick="triggerPull()"><i data-lucide="cloud-download"></i> Récupérer depuis le Cloud (PULL)</button>
               <button class="btn btn-sm btn-secondary" onclick="DB.syncToSupabase(true)"><i data-lucide="cloud-lightning"></i> Envoyer vers le Cloud (PUSH)</button>
               <button class="btn btn-xs btn-outline-danger" onclick="repairSync()"><i data-lucide="wrench"></i> Réparer l'envoi Cloud</button>
@@ -1985,7 +2016,8 @@ async function showLocalStockCheck(button) {
         </details>`).join('')}
       </div>
       <p style="margin-top:12px;font-size:12px">Lecture seule. Ce contrôle n’interroge pas le serveur et ne déclenche aucun envoi. Une ligne peut compter dans plusieurs catégories. Ne cumulez pas ces chiffres.</p>`,
-      {footer:'<button class="btn btn-secondary" onclick="UI.closeModal()">Fermer</button>'});
+      {footer:`${Auth.can('stock_adjust') ? '<button class="btn btn-primary" onclick="StockRepair.open(this)">Corriger les écarts</button>' : ''}
+         <button class="btn btn-secondary" onclick="UI.closeModal()">Fermer</button>`});
   } catch (_) {
     UI.toast('Contrôle interrompu. Le stock de cette caisse reste à vérifier.', 'error');
   } finally {

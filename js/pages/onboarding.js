@@ -450,6 +450,14 @@ const Onboarding = {
       if (sbUrl && sbKey) {
         updateStatus('Configuration de la connexion cloud...');
         await DB.configureSupabase(sbUrl, sbKey);
+        const access = await DB.terminalStatus();
+        if (access.enforced && access.employeeLogin && !access.registered) {
+          // La récupération des données métier commence après la connexion.
+          localStorage.setItem('onboarding_done', 'true');
+          UI.toast('Pharmacie configurée. Connectez-vous avec votre compte OrdiveX.', 'info');
+          Router.navigate('login');
+          return;
+        }
 
         // IMPORTANT : supprimer le timestamp de dernier pull pour forcer un pull COMPLET
         localStorage.removeItem('pharma_last_pull_ts');

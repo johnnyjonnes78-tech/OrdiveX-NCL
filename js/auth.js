@@ -7,20 +7,27 @@ const Auth = {
   // sert à distinguer "vraiment mauvais identifiants" d'un "poste pas synchronisé").
   lastLoginError: null,
 
-  async login(username, password) {
+  async login(username, password, pin='', requireVerifiedPin=false) {
     Auth.lastLoginError = null;
+    Auth.pinVerified = false;
+    const proof = {password:String(password || '').trim(),pin:String(pin || '').trim()};
     const uInput = String(username || '').trim().toLowerCase();
-    const pInput = String(password || '').trim();
+    const pInput = proof.password;
     if (!uInput || !pInput) {
       Auth.lastLoginError = 'invalid_credentials';
       return null;
     }
     let users;
     try {
-      users = await DB.loginUsers(uInput);
+      users = await DB.loginUsers(uInput,proof);
     } catch (error) {
-      console.warn('[Auth] Lecture locale impossible', error.name);
-      Auth.lastLoginError = 'local_storage';
+      Auth.lastLoginError = error.loginCode || 'local_storage';
+      return null;
+    }
+    // Un PIN demandé par le serveur doit être confirmé par cette même connexion.
+    if (requireVerifiedPin && !proof.pinVerified) {
+      if (proof.employee) await DB.endEmployeeAccess();
+      Auth.lastLoginError = 'employee_service';
       return null;
     }
     const matches = users.filter(u => String(u.username || '').trim().toLowerCase() === uInput);
@@ -36,9 +43,13 @@ const Auth = {
     }
     const session = { id: 'session_' + Date.now(), userId: user.id, username: user.username, role: user.role, name: user.name, loginTime: Date.now() };
     if (!await DB.dbPut('sessions', session)) {
+      if (proof.employee) await DB.endEmployeeAccess();
       Auth.lastLoginError = 'local_storage';
       return null;
     }
+    Auth.pinVerified = proof.pinVerified === true;
+    Auth.loginScope = proof.scope;
+    Auth.employeeLogin = proof.employee === true;
     DB.AppState.currentUser = { ...user, sessionId: session.id };
     await DB.writeAudit('LOGIN', 'session', session.id, { username }, user.id);
     // Charger les permissions dynamiques pour ce rôle
@@ -89,7 +100,11 @@ const Auth = {
       await DB.writeAudit('LOGOUT', 'session', null, {}, DB.AppState.currentUser.id);
     }
     if (window.SecurityLock) window.SecurityLock.stop();
+    Auth.pinVerified = false;
+    Auth.loginScope = null;
+    Auth.employeeLogin = false;
     DB.AppState.currentUser = null;
+    await DB.endEmployeeAccess?.();
     Router.navigate('login');
   },
 
