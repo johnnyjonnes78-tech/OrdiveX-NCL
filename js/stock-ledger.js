@@ -99,7 +99,10 @@ const StockLedger = (() => {
         value._stockOp = operationId;
         const key = name + ':' + value.id;
         const base = previous ? {
-          version: previous._stockOp ? version(previous) : previous._serverVersion ?? previous.updatedAt ?? version(previous),
+          // NULL est une version serveur connue sur les anciens catalogues.
+          // Après une opération en attente, la base reste sa révision locale.
+          version: previous._stockOp ? version(previous) :
+            previous._serverVersion !== undefined ? previous._serverVersion : previous.updatedAt ?? version(previous),
           quantity: previous.quantity, lastMovementId: previous.lastMovementId ?? null,
           status: previous.status, location: previous.location, expiryDate: previous.expiryDate,
           productId: previous.productId

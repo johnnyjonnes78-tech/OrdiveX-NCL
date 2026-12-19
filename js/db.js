@@ -2219,11 +2219,12 @@ async function syncToSupabase(isManual = false) {
     window.NM.requestSync(isManual);
     return;
   }
-  return _internalSyncToSupabase();
+  return _internalSyncToSupabase(isManual);
 }
 
-async function _internalSyncToSupabase() {
-  if (_syncInProgress || _restoreInProgress) return;
+async function _internalSyncToSupabase(isManual = false) {
+  if (_syncInProgress || _restoreInProgress) return false;
+  let partial = false;
   _syncInProgress = true;
   _showSyncIndicator(true);
 
@@ -2236,10 +2237,10 @@ async function _internalSyncToSupabase() {
       if ((await StockSync.pendingOperations()).length && (await dbGetByKey('settings', 'supabase_url'))?.value) {
         throw new Error('Connexion Supabase indisponible. Stock en attente.');
       }
-      return;
+      return false;
     }
     await _checkSyncAccess(sb);
-    totalPendingCount = await StockSync.flush(sb);
+    totalPendingCount = await StockSync.flush(sb, isManual === true);
     _hasMorePending = totalPendingCount === 100;
 
     // Propager les suppressions en attente AVANT les upserts, pour minimiser
@@ -2587,6 +2588,7 @@ async function _internalSyncToSupabase() {
         }
 
         if (lastError && navigator.onLine) {
+          partial = true;
           // Toujours logger l'erreur réelle, y compris les refus RLS — une
           // pharmacie a eu un échec de push silencieux (settings/users
           // jamais synchronisés) sans AUCUN message nulle part, car ce cas
@@ -2597,6 +2599,7 @@ async function _internalSyncToSupabase() {
           console.error(`[Flash] ❌ ${storeName}:`, lastError.message || lastError);
         }
       } catch (storeError) {
+        partial = true;
         if (protectedStore) {
           if (!candidates) throw storeError;
           for (const row of candidates) if (row._synced === false) heldProducts.add(productKey(row));
@@ -2678,7 +2681,7 @@ async function _internalSyncToSupabase() {
 
     // Tracking désactivé — table push_tracking non présente dans Supabase client
     // (supprimé pour éviter les erreurs silencieuses en prod)
-
+    return !partial && !_hasMorePending;
   } catch (globalError) {
     const errStr = String(globalError?.message || globalError || '');
     const isNetErr = errStr.includes('fetch') || errStr.includes('network') || errStr.includes('ERR_') || errStr.includes('timeout') || errStr.includes('Failed');

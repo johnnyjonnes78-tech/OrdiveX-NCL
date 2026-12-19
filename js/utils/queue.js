@@ -2,20 +2,15 @@
  * OrdiveX - OperationQueue v1.0
  * File d attente persistante (IndexedDB) pour les operations offline
  *
- * Principe :
- *   - Toute operation critique (vente, mouvement stock, paiement)
- *     est d abord ecrite dans la file AVANT d etre envoyee a Supabase.
- *   - Si l application se ferme brutalement, la file est relue au
- *     prochain demarrage et les operations sont reenvoyees.
- *   - Chaque operation a un statut : pending / processing / done / error
- *   - Integre avec le backoff exponentiel existant dans db.js
+ * Les entrées SYNC_STORE demandent un passage global. Les opérations
+ * stock_pending portent leurs propres données et leur accusé de réception.
+ * Seul StockSync peut les retirer de la file après confirmation du serveur.
  */
 
 const OperationQueue = (function () {
 
   const STORE_NAME = 'syncQueue';
   const MAX_RETRIES = 5;
-  const BACKOFF = [1000, 2000, 5000, 10000, 30000]; // delais entre retries
 
   // Ouvre la base IDB via la fonction centrale db.js
   function _getDB() {
@@ -50,23 +45,16 @@ const OperationQueue = (function () {
 
   // Lire toutes les operations en attente ou en erreur (PAS les 'failed' —
   // celles-ci ont epuise leurs tentatives automatiques, voir getFailed()).
-  async function getPending() {
-    const db = await _getDB();
-    return new Promise(function (resolve, reject) {
-      var results = [];
-      var tx = db.transaction([STORE_NAME], 'readonly');
-      var store = tx.objectStore(STORE_NAME);
-      var req = store.openCursor();
-      req.onsuccess = function (e) {
-        var cursor = e.target.result;
-        if (!cursor) { resolve(results); return; }
-        var op = cursor.value;
-        if (op.status === 'pending' || op.status === 'error') {
-          if (op.retries < MAX_RETRIES) results.push(op);
-        }
-        cursor.continue();
-      };
-      req.onerror = function () { reject(req.error); };
+  async function getPending(includeInterrupted = false) {
+    const database = db || await _getDB();
+    return new Promise((resolve, reject) => {
+      const tx = database.transaction(STORE_NAME, 'readonly');
+      const index = tx.objectStore(STORE_NAME).index('status');
+      const states = includeInterrupted ? ['pending','error','processing'] : ['pending','error'];
+      const reads = states.map(state => index.getAll(state));
+      tx.onabort = () => reject(tx.error);
+      tx.oncomplete = () => resolve(reads.flatMap(req => req.result)
+        .filter(op => op.retries < MAX_RETRIES));
     });
   }
 
@@ -200,78 +188,59 @@ const OperationQueue = (function () {
   // PROCESSEUR PRINCIPAL
   // Lance le traitement de la file quand on revient en ligne
   // ─────────────────────────────────────────────────
-  var _processing = false;
+  let processing = null;
 
-  async function process() {
-    if (_processing) return;
-    const isOnline = window.NM && typeof window.NM.isOnline === 'function' ? window.NM.isOnline() : navigator.onLine;
-    if (!isOnline) return;
-
-    _processing = true;
-
-    try {
-      var ops = await getPending();
-      if (!ops.length) { _processing = false; return; }
-
-      console.log('[Queue] ' + ops.length + ' operation(s) en attente - traitement...');
-
-      for (var i = 0; i < ops.length; i++) {
-        var op = ops[i];
-
-        // Attendre le delai de backoff si c est un retry
-        if (op.retries > 0) {
-          var delay = BACKOFF[Math.min(op.retries - 1, BACKOFF.length - 1)];
-          await new Promise(function (r) { setTimeout(r, delay); });
-        }
-
-        // Verifier qu on est toujours en ligne avant chaque operation
-        const stillOnline = window.NM && typeof window.NM.isOnline === 'function' ? window.NM.isOnline() : navigator.onLine;
-        if (!stillOnline) break;
-
-        try {
-          await updateStatus(op.id, 'processing');
-          await _executeOperation(op);
-          await updateStatus(op.id, 'done');
-          console.log('[Queue] OK: ' + op.type + ' (' + op.id + ')');
-        } catch (err) {
-          await updateStatus(op.id, 'error', err && err.message ? err.message : String(err));
-          console.warn('[Queue] Echec: ' + op.type + ' (retry ' + (op.retries + 1) + '/' + MAX_RETRIES + ')');
-          
-          // Vérifier si le réseau a été coupé suite à cet échec, et arrêter la boucle si oui
-          const checkOnline = window.NM && typeof window.NM.isOnline === 'function' ? window.NM.isOnline() : navigator.onLine;
-          if (!checkOnline) {
-            console.log('[Queue] Réseau déconnecté détecté pendant l\'exécution -> arrêt immédiat de la file.');
-            break;
+  // Seules les demandes présentes au départ sont concernées. Une autre fenêtre
+  // a pu finir le travail ou une nouvelle saisie a pu arriver pendant l'envoi.
+  function finishBatch(batch, error) {
+    if (!batch.length) return Promise.resolve();
+    return new Promise((resolve,reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+      for (const before of batch) {
+        const request = store.get(before.id);
+        request.onsuccess = () => {
+          const op = request.result;
+          if (op?.type !== 'SYNC_STORE' || op.status !== before.status ||
+              op.updatedAt !== before.updatedAt || op.retries !== before.retries) return;
+          op.updatedAt = Date.now();
+          if (!error) {
+            op.status = 'done';
+            delete op.lastError;
+          } else {
+            op.lastError = error.message || 'Échec de synchronisation';
+            op.retries++;
+            op.status = op.retries >= MAX_RETRIES ? 'failed' : 'error';
+            if (op.status === 'failed') op.failedAt = op.updatedAt;
           }
-        }
+          store.put(op);
+        };
       }
-
-      // Nettoyer les ops terminees en arriere-plan
-      cleanDone().catch(function () {});
-
-    } catch (err) {
-      console.warn('[Queue] Erreur processeur:', err && err.message ? err.message : err);
-    } finally {
-      _processing = false;
-    }
+    });
   }
 
-  // Execute une operation selon son type
-  async function _executeOperation(op) {
-    switch (op.type) {
-      case 'SYNC_STORE':
-        // Declenche un syncToSupabase cible sur le store concerne
-        if (window.DB && typeof window.DB.syncToSupabase === 'function') {
-          // Utilise _internalSyncToSupabase si disponible pour contourner les guards
-          const syncFn = window.DB._internalSyncToSupabase || window.DB.syncToSupabase;
-          await syncFn(op.payload && op.payload.store ? [op.payload.store] : null);
-        }
-        break;
-
-      default:
-        // Type inconnu : on marque done pour ne pas bloquer
-        console.warn('[Queue] Type inconnu ignore:', op.type);
+  async function syncBatch(isManual) {
+    if (!navigator.onLine || !window.DB?._internalSyncToSupabase) return false;
+    const batch = (await getPending(true)).filter(op => op.type === 'SYNC_STORE');
+    // Même sans notification, un ticket de stock peut attendre une confirmation.
+    try {
+      if (!await window.DB._internalSyncToSupabase(isManual)) return false;
+    } catch (err) {
+      // Un refus du premier ticket de stock précède l'envoi des autres
+      // tables. Ne pas épuiser les tentatives de celles qui n'ont pas été lues.
+      if (err?.code !== 'STOCK_PRODUCT_CONFLICT') await finishBatch(batch, err);
+      throw err;
     }
+    await finishBatch(batch);
+    if (batch.length) cleanDone().catch(() => {});
+    return true;
+  }
+
+  function process(isManual = false) {
+    if (!processing) processing = syncBatch(isManual).finally(() => { processing = null; });
+    return processing;
   }
 
   // ─────────────────────────────────────────────────
@@ -283,7 +252,7 @@ const OperationQueue = (function () {
       if (window.NM && typeof window.NM.requestSync === 'function') {
         window.NM.requestSync();
       } else {
-        setTimeout(process, 2000);
+        setTimeout(() => process().catch(err => console.warn('[Queue]', err.message)), 2000);
       }
     };
 

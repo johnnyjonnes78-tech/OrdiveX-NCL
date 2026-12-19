@@ -1928,7 +1928,15 @@ function localPendingDetail(report) {
   const details = report.pendingDetails.map(item => {
     const when = item.createdAt && new Date(item.createdAt);
     const date = when && Number.isFinite(when.getTime()) ? when.toLocaleString('fr-FR') : 'Date inconnue';
-    return `<li><strong>${item.label}</strong> · ${date} · ${item.products} produit(s) · ${item.destination}</li>`;
+    const refusal = item.refusal;
+    const details = refusal?.checked ? `
+      <br>Comparaison de ${refusal.checked} fiche(s) sur ${refusal.total}.
+      Fiches non visibles sur le serveur (${refusal.unseen}), versions absentes (${refusal.empty}),
+      autres versions différentes (${refusal.different}).
+      ${refusal.ids.length ? 'Premiers identifiants à vérifier · ' + refusal.ids.join(', ') : ''}` : '';
+    const warning = refusal ? `<p class="text-danger">Le serveur a refusé une fiche le ${new Date(refusal.at).toLocaleString('fr-FR')}.
+      Cette opération et les suivantes restent en attente. Ne ressaisissez pas les quantités.${details}</p>` : '';
+    return `<li><strong>${item.label}</strong> · ${date} · ${item.products} produit(s) · ${item.destination}${warning}</li>`;
   });
   return `<p>Lignes actuellement liées à la file</p>
     <p>${rows.products} fiches · ${rows.stock} soldes · ${rows.lots} lots · ${rows.movements} mouvements</p>
@@ -1976,6 +1984,10 @@ async function showLocalStockCheck(button) {
         'Opérations en attente dont le projet enregistré diffère de celui configuré sur cette caisse.'],
       ['Anciennes suppressions en attente', report.pendingDeletes,
         'Demandes de suppression de fiches, soldes, lots ou mouvements encore présentes dans l’ancienne file.'],
+      ...(report.legacyImports ? [[
+        'Anciennes fiches importées sans version serveur', report.legacyImports,
+        'Ces fiches sont marquées comme envoyées sur la caisse. Leur présence sur le serveur reste à vérifier avant un inventaire. Une ancienne colonne d’import peut contenir le seuil d’alerte. Ne l’ajoutez pas au stock.'
+      ]] : []),
       ['Lignes non confirmées sans opération dans la file', report.noOperation,
         'Ce compteur additionne les fiches, les soldes, les lots et les mouvements à vérifier. Il ne mesure ni les unités manquantes ni les ventes perdues.', localUnconfirmedBreakdown(report)],
       ['Lignes en conflit ou en attente de justification', report.conflicts,

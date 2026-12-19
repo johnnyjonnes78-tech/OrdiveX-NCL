@@ -1,5 +1,5 @@
 {
-  "version": "9.13.10",
+  "version": "9.13.11",
   "date": "2026-12-19",
-  "changelog": "Retour du clavier PIN et correction locale des écarts vérifiables avec sauvegarde de sécurité."
+  "changelog": "Regroupement des envois, diagnostic des fiches refusées et repérage des anciens imports sans version serveur."
 }

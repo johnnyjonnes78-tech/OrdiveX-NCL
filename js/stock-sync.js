@@ -308,7 +308,56 @@ const StockSync = (() => {
     });
   }
 
-  async function flush(sb) {
+  const productRetryDelay = 60000;
+  function productRefusal(deferred) {
+    const error = new Error('Document absent ou modifié (products)');
+    error.code = 'STOCK_PRODUCT_CONFLICT';
+    error.deferred = deferred;
+    return error;
+  }
+
+  // Uniquement après un refus explicite. Comparer des versions techniques,
+  // sans télécharger le catalogue ni remplacer la base du ticket refusé.
+  async function inspectRefusal(sb, entry) {
+    const at = Date.now();
+    const changes = entry.operation.changes.filter(c => c.table === 'products' && c.base && validId(c.row.id));
+    const sample = changes.slice(0, 100);
+    if (!sample.length || !sb.from) return { at };
+    const ids = sample.map(c => c.row.id);
+    const reply = await _withTimeout(sb.from('products').select('id,updatedAt').in('id', ids), 5000);
+    if (reply.error || !Array.isArray(reply.data)) return { at };
+    const versions = new Map(reply.data.map(p => [p.id, p.updatedAt]));
+    const result = { at, checked: sample.length, total: changes.length, unseen: 0, empty: 0, different: 0, ids: [] };
+    for (const {row,base} of sample) {
+      const value = versions.get(row.id);
+      if (!versions.has(row.id)) result.unseen++;
+      else if (value === base.version) continue;
+      else if (value === null) result.empty++;
+      else result.different++;
+      if (result.ids.length < 5) result.ids.push(row.id);
+    }
+    return result;
+  }
+
+  // L'opération dont le serveur calcule l’empreinte doit rester rigoureusement identique.
+  // Ne jamais réinsérer une entrée confirmée entre-temps par un autre onglet.
+  function rememberRefusal(entry, info) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('syncQueue', 'readwrite');
+      const queue = tx.objectStore('syncQueue');
+      tx.onabort = () => reject(tx.error);
+      tx.oncomplete = () => { _invalidateCache('syncQueue'); resolve(); };
+      const read = queue.get(entry.id);
+      read.onsuccess = () => {
+        const current = read.result;
+        if (current?.status !== 'stock_pending' || current.project !== entry.project ||
+            current.operation?.id !== entry.operation.id || current.productRefusal?.at > info.at) return;
+        queue.put({ ...current, productRefusal: info });
+      };
+    });
+  }
+
+  async function flush(sb, isManual = false) {
     const entries = await pendingOperations();
     if (!entries.length) return 0;
     try {
@@ -321,14 +370,26 @@ const StockSync = (() => {
         throw new Error('Projet de stock absent ou différent. Les opérations restent sur cette caisse.');
       }
       for (const entry of entries) {
+        const age = Date.now() - entry.productRefusal?.at;
+        if (!isManual && age >= 0 && age < productRetryDelay) throw productRefusal(true);
         const { data, error } = await _withTimeout(sb.rpc('ordivex_stock_apply', { p_op: entry.operation }), 30000);
+        if (error?.message === 'Document absent ou modifié (products)') {
+          const info = await inspectRefusal(sb, entry).catch(() => ({ at: Date.now() }));
+          await rememberRefusal(entry, info).catch(() => console.warn('[Stock] Diagnostic non enregistré.'));
+          throw productRefusal(false);
+        }
         if (error) throw new Error(error.message || 'Envoi de stock interrompu.');
         await acknowledge(entry, data);
       }
       return entries.length;
     } catch (error) {
-      console.warn('[Stock] Opérations conservées en attente', error.message);
-      window.UI?.toast?.('Stock en attente sur ce poste. Vérifiez la synchronisation avant de changer de caisse.', 'warning', 9000);
+      if (!error.deferred) {
+        console.warn('[Stock] Opérations conservées en attente', error.message);
+        const message = error.code === 'STOCK_PRODUCT_CONFLICT'
+          ? 'Envoi suspendu. Vérifiez les fiches dans Paramètres → Cloud & Sync → Contrôler le stock de cette caisse. Ne ressaisissez pas les quantités.'
+          : 'Stock en attente sur ce poste. Vérifiez la synchronisation avant de changer de caisse.';
+        window.UI?.toast?.(message, 'warning', 9000);
+      }
       throw error;
     }
   }
@@ -357,7 +418,17 @@ const StockSync = (() => {
       : tables.has('lots') ? 'Modification de lot' : 'Opération à vérifier';
     const destination = !entry.project ? 'Sans projet associé'
       : entry.project === project ? 'Projet configuré' : 'Projet différent ou absent de cette caisse';
-    return {label, destination, products:productIds.size, createdAt:Number.isSafeInteger(entry.createdAt) ? entry.createdAt : null};
+    const detail = {label, destination, products:productIds.size, createdAt:Number.isSafeInteger(entry.createdAt) ? entry.createdAt : null};
+    const info = entry.productRefusal;
+    if (info && validId(info.at)) {
+      detail.refusal = { at:info.at };
+      if (['checked','total','unseen','empty','different'].every(key => Number.isSafeInteger(info[key]) && info[key] >= 0)) {
+        const {checked,total,unseen,empty,different} = info;
+        const ids = Array.isArray(info.ids) ? info.ids.filter(id => validId(id) && productIds.has(id)).slice(0,5) : [];
+        Object.assign(detail.refusal, {checked,total,unseen,empty,different,ids});
+      }
+    }
+    return detail;
   }
 
   // Contrôle à la demande dans une seule transaction de lecture. La file
@@ -371,6 +442,10 @@ const StockSync = (() => {
     const hasKey = !!String(settings.find(s=>s.key==='supabase_key')?.value || '').trim();
     const report = {
       products:products.length, stockRows:stock.length, lotRows:lots.length, movements:movements.length,
+      // L'ancien import CSV pouvait marquer une fiche comme synchronisée
+      // sans jamais recevoir la moindre version du serveur.
+      legacyImports:products.filter(p => Object.hasOwn(p,'_importQty') && p._synced === true &&
+        !p._stockOp && !Object.hasOwn(p,'_serverVersion') && p.updatedAt == null).length,
       configuration:project && hasKey ? 'configured' : project || hasKey ? 'incomplete' : 'local',
       pending:pending.length, pendingWithoutProject:pending.filter(entry=>!entry.project).length,
       pendingDetails:pending.slice(0,5).map(entry=>describePending(entry, project)),

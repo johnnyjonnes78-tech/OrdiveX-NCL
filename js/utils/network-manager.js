@@ -532,6 +532,12 @@
 
     notifyMutation(storeName) {
       if (storeName === 'syncQueue' || storeName === 'auditLog') return;
+      // Le registre de stock a déjà persisté le ticket dans la transaction.
+      if (storeName === 'stock') {
+        this._updateHealth();
+        this.requestSync();
+        return;
+      }
 
       if (window.OperationQueue && typeof window.OperationQueue.enqueue === 'function') {
         window.OperationQueue.enqueue('SYNC_STORE', { store: storeName })
@@ -580,8 +586,13 @@
           if (!isManual && !this.isOnline()) return;
           this.transition(NetworkState.SYNCING);
           try {
-            if (window.OperationQueue?.process) await window.OperationQueue.process();
-            if (window.DB?._internalSyncToSupabase) await window.DB._internalSyncToSupabase();
+            const sent = window.OperationQueue?.process
+              ? await window.OperationQueue.process(isManual)
+              : await window.DB?._internalSyncToSupabase?.(isManual);
+            if (!sent) {
+              if (this.state === NetworkState.SYNCING) this.transition(NetworkState.ONLINE);
+              return;
+            }
             // Revalider la connectivité réelle avant d'affirmer ONLINE : une
             // absence d'exception ne prouve pas qu'un échange a réellement
             // eu lieu avec le serveur (cf. getSupabaseClient() ci-dessus).
