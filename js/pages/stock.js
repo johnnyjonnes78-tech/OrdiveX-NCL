@@ -2,104 +2,71 @@
  * OrdiveX — Gestion des Stocks
  */
 
+function buildStockRows(products, stockAll, lots, settings) {
+  const describe = StockLedger.stockIndex(stockAll, lots);
+  const threshold = Number(settings.find(s => s.key === 'min_stock_alert')?.value) || 10;
+  return products.filter(p => p.status !== 'inactive').map(p => ({
+    ...p, ...describe(p), minStock: Number(p.minStock ?? threshold)
+  }));
+}
+
+function stockDiagnostics(products, stocks, lots) {
+  const rows = StockLedger.unlinked(products, stocks, lots);
+  const mount = document.getElementById('stock-unlinked');
+  if (!mount) return;
+  const wasOpen = mount.querySelector('details')?.open;
+  mount.dataset.count = rows.length;
+  if (!rows.length) { mount.replaceChildren(); return; }
+  const count = rows.reduce((n, r) => n + r.units, 0);
+  const numericId = row => Number.isSafeInteger(row.productId) ? row.productId : 'Inconnu';
+  const values = row => [numericId(row), row.balances, row.balances ? row.units : 'Absent',
+    row.lots, row.lotUnits, row.invalid || row.balances > 1 ? 'À contrôler' : ''];
+  const titles = ['Identifiant produit', 'Soldes', 'Unités enregistrées', 'Lots', 'Unités des lots physiques', 'Anomalie'];
+  mount.innerHTML = `
+    <details class="card" style="padding:12px;margin-bottom:12px" ${wasOpen ? 'open' : ''}>
+      <summary style="cursor:pointer;color:var(--danger)"><strong>${rows.length} référence(s) sans fiche produit · ${count} unités dans les soldes</strong></summary>
+      <p>Ces lignes restent conservées à part. Vérifiez la synchronisation, les justificatifs de réception et le comptage avant toute régularisation. Les deux colonnes de quantités ne s’additionnent pas.</p>
+      ${rows.length > 25 ? '<p>Les 25 premières références sont affichées par quantité décroissante.</p>' : ''}
+      ${Auth.can('stock_export') ? '<button type="button" class="btn btn-secondary">Exporter toutes les références sans fiche (CSV)</button>' : ''}
+      <div style="overflow:auto"><table><thead><tr>${titles.map(t => '<th>' + t + '</th>').join('')}</tr></thead>
+      <tbody>${rows.slice(0,25).map(r => '<tr>' + values(r).map(v => '<td>' + v + '</td>').join('') + '</tr>').join('')}</tbody></table></div>
+    </details>`;
+  mount.querySelector('button')?.addEventListener('click', () => {
+    if (!Auth.can('stock_export')) return;
+    const csv = [titles, ...rows.map(values)].map(cells => cells.join(';')).join('\r\n');
+    const url = URL.createObjectURL(new Blob(['\uFEFF', csv], {type:'text/csv;charset=utf-8'}));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'references-sans-fiche.csv';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+}
+
+function reserveLotsForTransfer(products, lots) {
+  const active = new Set(products.filter(p => p.status !== 'inactive').map(p => p.id));
+  return lots.filter(l => active.has(l.productId) && l.status === 'active' && l.location === 'reserve' && l.quantity > 0);
+}
+
 async function renderStock(container) {
   UI.loading(container, 'Chargement des stocks...');
 
-  const [allProducts, stockAll, lots, settings] = await Promise.all([
-    DB.dbGetAll('products'),
-    DB.dbGetAll('stock'),
-    DB.dbGetAll('lots'),
-    DB.dbGetAll('settings').catch(() => [])
-  ]);
+  const {products:allProducts, stock:stockAll, lots, settings} =
+    await DB.readSnapshot(['products','stock','lots','settings']);
   const products = allProducts.filter(p => p.status !== 'inactive');
   await new Promise(r => setTimeout(r, 0));
-
-  const stockMap = {};
-  stockAll.forEach(s => { stockMap[s.productId] = s; });
-
-  const thresholdSetting = (settings || []).find(s => s.key === 'min_stock_alert');
-  const defaultThreshold = parseInt(thresholdSetting ? thresholdSetting.value : '10', 10) || 10;
-
-  // Indexer les lots par productId pour éviter un O(n²) - Inclure les lots bloqués (expirés)
-  const lotsMap = {};
-  // Produits ayant EU un lot un jour, quel que soit son statut actuel (y
-  // compris détruit/expiré) — c'est CE signal, pas lotsMap ci-dessus, qui
-  // correspond à isLotTracked côté POS (pos.js: hasAnyLotMap compte TOUT lot,
-  // sans filtrer par statut). Les deux ensembles divergent volontairement :
-  // lotsMap sert à calculer une quantité DISPONIBLE (donc filtré aux lots
-  // actifs/bloqués), hasAnyLotSet sert à savoir si le POS traite ce produit
-  // comme "à lots" pour la vente (donc non filtré).
-  const hasAnyLotSet = new Set();
-  // Correctif (signalé — "Réparer tout" répond "déjà correct" sur des
-  // produits que la carte affiche comme incohérents) : lotsMap ci-dessus
-  // inclut DÉLIBÉRÉMENT les lots 'blocked' (expirés non détruits) — utile
-  // pour qtyRayon/qtyReserve, la quantité physique réellement présente
-  // affichée dans le tableau. Mais la détection d'incohérence doit
-  // correspondre EXACTEMENT à ce que le POS utilise pour décider si une
-  // vente est possible (addToCart, pos.js), qui ne compte QUE les lots
-  // 'active' (jamais 'blocked' — un lot expiré n'est pas vendable). Sans
-  // cette distinction, un produit avec du stock expiré non détruit pouvait
-  // être signalé "incohérent" par la carte alors que ses lots actifs
-  // couvraient déjà parfaitement le total affiché — et "Réparer tout"
-  // (qui, lui, compte juste comme le POS) le trouvait à raison déjà
-  // correct. Les deux utilisent maintenant la MÊME base de calcul.
-  const activeLotSumMap = {};
-  lots.forEach(l => {
-    hasAnyLotSet.add(l.productId);
-    if (l.status === 'active' || l.status === 'blocked') {
-      if (!lotsMap[l.productId]) lotsMap[l.productId] = [];
-      lotsMap[l.productId].push(l);
-    }
-    if (l.status === 'active') {
-      activeLotSumMap[l.productId] = (activeLotSumMap[l.productId] || 0) + (l.quantity || 0);
-    }
-  });
-
-  const stockData = products.map(p => {
-    const pLots = lotsMap[p.id] || [];
-    let qtyRayon = 0, qtyReserve = 0;
-    pLots.forEach(l => {
-      if (!l.location || l.location === 'rayon') qtyRayon += (l.quantity || 0);
-      else qtyReserve += (l.quantity || 0);
-    });
-    const minVal = (p.minStock !== undefined && p.minStock !== null && p.minStock !== '') ? parseInt(p.minStock, 10) : defaultThreshold;
-    const currentStock = stockMap[p.id]?.quantity || 0;
-    const activeLotSum = activeLotSumMap[p.id] || 0;
-    // Détection de cohérence stock<->lots (signalé par un client — un produit
-    // "à lots" (au moins un lot a existé un jour, MÊME détruit/expiré — voir
-    // hasAnyLotSet ci-dessus, pour matcher exactement isLotTracked du POS)
-    // dont le total affiché ne correspond à aucun lot ACTIF réel bloque
-    // la vente au POS avec un message "Stock incohérent". Basé sur les
-    // lots ACTIFS uniquement (activeLotSum), pas qtyRayon+qtyReserve
-    // (qui inclut les lots bloqués/expirés) — voir commentaire ci-dessus.
-    // Cause connue et corrigée pour les nouveaux cas (import CSV, v9.10.19)
-    // mais ne répare pas rétroactivement les produits déjà affectés avant
-    // ce correctif. Lecture seule ici — aucune correction automatique de
-    // donnée métier ambiguë (voir "Ajuster le Stock", seul chemin de
-    // correction, avec confirmation humaine du chiffre réel).
-    const stockMismatch = hasAnyLotSet.has(p.id) && activeLotSum !== currentStock;
-    return {
-      ...p,
-      currentStock,
-      reservedQty: stockMap[p.id]?.reservedQuantity || 0,
-      lots: pLots,
-      qtyRayon,
-      qtyReserve,
-      minStock: minVal,
-      stockMismatch,
-      lotSum: activeLotSum,
-    };
-  });
+  const stockData = buildStockRows(products, stockAll, lots, settings || []);
   const mismatchCount = stockData.filter(p => p.stockMismatch).length;
   // Compte les LOTS (pas les produits) en réserve avec du stock réel — sert
   // au bouton de transfert groupé vers le rayon (ex: après un import stock
   // CSV sans colonne Emplacement, qui met tout en réserve par défaut).
-  const reserveLotsCount = lots.filter(l => l.status === 'active' && l.location === 'reserve' && (l.quantity || 0) > 0).length;
+  const reserveLotsCount = reserveLotsForTransfer(allProducts, lots).length;
 
   // Stats
   const totalProducts = products.length;
   const inStock = stockData.filter(p => p.currentStock > 0).length;
-  const ruptures = stockData.filter(p => p.currentStock === 0).length;
+  const ruptures = stockData.filter(p => p.confirmedZero).length;
+  const uninitialized = stockData.filter(p => p.uninitialized).length;
   const lowStock = stockData.filter(p => p.currentStock > 0 && p.currentStock <= p.minStock).length;
 
   const today = new Date();
@@ -119,18 +86,19 @@ async function renderStock(container) {
         ${Auth.can('stock_import') ? `<button class="btn btn-secondary" onclick="showImportStockModal()"><i data-lucide="upload"></i> Importer Stock (CSV)</button>` : ''}
         <input type="file" id="import-stock-file" accept=".csv" style="display:none" onchange="importStockCsv(event)">
         ${Auth.can('po_receive') || Auth.can('stock_adjust') ? `<button class="btn btn-primary" onclick="renderStockEntry()"><i data-lucide="plus"></i> Entrée Stock</button>` : ''}
-        ${mismatchCount > 0 && (Auth.can('stock_adjust') || DB.AppState.currentUser?.role === 'admin') ? `<button class="btn btn-danger" onclick="bulkRepairStockLots()"><i data-lucide="wrench"></i> Réparer tout (${mismatchCount})</button>` : ''}
+        <button class="btn btn-secondary" onclick="bulkRepairStockLots()">Vérifier les écarts</button>
         ${reserveLotsCount > 0 && (Auth.can('stock_adjust') || DB.AppState.currentUser?.role === 'admin') ? `<button class="btn btn-secondary" onclick="bulkTransferAllToRayon()"><i data-lucide="arrow-right-left"></i> Transférer tout vers le rayon (${reserveLotsCount})</button>` : ''}
       </div>
     </div>
-
+    <div id="stock-unlinked"></div>
     <div class="stats-bar">
       <div class="stat-chip stat-blue" style="cursor:pointer" title="Tous les produits — clic pour retirer les filtres" onclick="resetStockFilters()"><span class="stat-val">${totalProducts}</span><span class="stat-label">Produits</span></div>
       <div class="stat-chip stat-green" style="cursor:pointer" title="Produits avec du stock — clic pour filtrer" onclick="document.getElementById('stock-filter-status').value='instock';filterStock()"><span class="stat-val">${inStock}</span><span class="stat-label">En Stock</span></div>
       <div class="stat-chip stat-orange" style="cursor:pointer" title="Stock bas — clic pour filtrer" onclick="document.getElementById('stock-filter-status').value='low';filterStock()"><span class="stat-val">${lowStock}</span><span class="stat-label">Stock Bas</span></div>
-      <div class="stat-chip stat-red" style="cursor:pointer" title="Ruptures — clic pour filtrer" onclick="document.getElementById('stock-filter-status').value='rupture';filterStock()"><span class="stat-val">${ruptures}</span><span class="stat-label">Ruptures</span></div>
+      <div class="stat-chip stat-red" style="cursor:pointer" title="Stock enregistré à zéro" onclick="document.getElementById('stock-filter-status').value='confirmed';filterStock()"><span class="stat-val">${ruptures}</span><span class="stat-label">Ruptures confirmées</span></div>
       <div class="stat-chip stat-purple" style="cursor:pointer" title="Expiration proche (<90j) — clic pour filtrer" onclick="document.getElementById('stock-filter-status').value='expiry';filterStock()"><span class="stat-val">${alertExpiry}</span><span class="stat-label">Exp. < 90j</span></div>
-      ${mismatchCount > 0 ? `<div class="stat-chip stat-red" style="cursor:pointer" title="Le total affiché ne correspond à aucun lot réel — clic pour filtrer" onclick="document.getElementById('stock-filter-status').value='mismatch';filterStock()"><span class="stat-val">${mismatchCount}</span><span class="stat-label">⚠ Incohérences</span></div>` : ''}
+      <div class="stat-chip stat-red" id="stock-mismatch" style="cursor:pointer;${mismatchCount ? '' : 'display:none'}" onclick="document.getElementById('stock-filter-status').value='mismatch';filterStock()"><span class="stat-val">${mismatchCount}</span><span class="stat-label">⚠ Incohérences</span></div>
+      <div class="stat-chip" id="stock-uninitialized" style="cursor:pointer" onclick="document.getElementById('stock-filter-status').value='uninitialized';filterStock()"><span class="stat-val">${uninitialized}</span><span class="stat-label">Sans stock initial</span></div>
     </div>
 
     <!-- Filters -->
@@ -141,10 +109,12 @@ async function renderStock(container) {
         <option value="instock">En stock (tout niveau)</option>
         <option value="ok">En stock normal</option>
         <option value="low">Stock bas</option>
-        <option value="rupture">Rupture</option>
+        <option value="rupture">Rupture (y compris sans stock initial)</option>
+        <option value="confirmed">Rupture confirmée (stock à zéro)</option>
         <option value="expiry">Expiration proche</option>
         <option value="expired">Déjà expiré</option>
-        ${mismatchCount > 0 ? `<option value="mismatch">⚠ Incohérence stock/lots</option>` : ''}
+        <option value="mismatch">⚠ Écarts à vérifier</option>
+        <option value="uninitialized">Sans stock initial</option>
       </select>
       <select id="stock-filter-location" class="filter-select" onchange="filterStock()">
         <option value="">Tous les emplacements</option>
@@ -181,6 +151,7 @@ async function renderStock(container) {
   `;
 
   window._stockData = stockData;
+  stockDiagnostics(allProducts, stockAll, lots);
   renderStockTable(stockData);
 
   document.getElementById('stock-search')?.focus();
@@ -221,25 +192,22 @@ function filterStock() {
   if (category) data = data.filter(p => p.category === category);
   if (form) data = data.filter(p => (p.form || p.forme || '').trim() === form);
 
-  if (status === 'rupture') data = data.filter(p => p.currentStock === 0);
+  if (status === 'rupture') data = data.filter(p => p.matchesRupture);
+  else if (status === 'confirmed') data = data.filter(p => p.confirmedZero);
+  else if (status === 'uninitialized') data = data.filter(p => p.uninitialized);
   else if (status === 'low') data = data.filter(p => p.currentStock > 0 && p.currentStock <= p.minStock);
   else if (status === 'ok') data = data.filter(p => p.currentStock > p.minStock);
   else if (status === 'instock') data = data.filter(p => p.currentStock > 0);
   else if (status === 'mismatch') data = data.filter(p => p.stockMismatch);
-  else if (status === 'expiry') {
-    data = data.filter(p => {
-      const lotExpiry = p.lots.some(l => { const d = UI.daysUntilExpiry(l.expiryDate); return d !== null && d > 0 && d <= 90 && (l.quantity || 0) > 0; });
-      // Fallback sur products.expiryDate seulement si le produit a encore du stock
-      const prodExpiry = p.currentStock > 0 && p.expiryDate ? (UI.daysUntilExpiry(p.expiryDate) !== null && UI.daysUntilExpiry(p.expiryDate) > 0 && UI.daysUntilExpiry(p.expiryDate) <= 90) : false;
-      return lotExpiry || prodExpiry;
-    });
-  } else if (status === 'expired') {
-    data = data.filter(p => {
-      const lotExpired = p.lots.some(l => { const d = UI.daysUntilExpiry(l.expiryDate); return d !== null && d <= 0 && (l.quantity || 0) > 0; });
-      // Fallback seulement si le produit a encore du stock
-      const prodExpired = p.currentStock > 0 && p.expiryDate ? (UI.daysUntilExpiry(p.expiryDate) !== null && UI.daysUntilExpiry(p.expiryDate) <= 0) : false;
-      return lotExpired || prodExpired;
-    });
+  else if (status === 'expiry' || status === 'expired') {
+    const matchesDate = value => {
+      const date = StockLedger.expiryDay(value);
+      if (!date) return false;
+      const days = UI.daysUntilExpiry(date);
+      return status === 'expired' ? days <= 0 : days > 0 && days <= 90;
+    };
+    data = data.filter(p => p.lots.some(l => l.quantity > 0 && matchesDate(l.expiryDate)) ||
+      (!p.nextLotExpiry && p.currentStock > 0 && matchesDate(p.expiryDate)));
   }
 
   if (location === 'rayon') data = data.filter(p => p.qtyRayon > 0);
@@ -298,19 +266,18 @@ function renderStockTable(data) {
         <span class="text-muted text-sm">${r.dci || r.brand || ''}</span>
       </div>` },
     { label: 'Catégorie', render: r => `<span class="category-tag">${r.category}</span>` },
-    { label: 'Stock', render: r => UI.stockBadge(r.currentStock, r.minStock, r) },
+    { label: 'Stock', render: r => r.stockMismatch
+        ? '<span class="badge badge-warning">' + (r.waiting ? 'Mouvement en attente' : r.syncConflict ? 'Conflit de synchronisation' : 'À vérifier') +
+        ' · total ' + (r.currentStock ?? 'absent') + ' · lots ' + r.lotSum + '</span>'
+      : r.currentStock === null ? '<span class="badge badge-neutral">Sans stock initial</span>'
+      : UI.stockBadge(r.currentStock, r.minStock, r) + (r.blocked ? ' · ' + r.blocked + ' bloqué(s)' : '') },
     { label: 'Min. Seuil', key: 'minStock' },
     { label: 'Lots actifs', render: r => `<span class="text-center">${r.lots.length}</span>` },
     {
       label: 'Prochaine Exp.', render: r => {
-        // Uniquement les lots actifs avec du stock disponible
-        const activeLots = r.lots.filter(l => l.expiryDate && l.status === 'active' && (l.quantity || 0) > 0);
-        if (activeLots.length > 0) {
-          activeLots.sort((a, b) => new Date(a.expiryDate) - new Date(b.expiryDate));
-          return UI.expiryBadge(activeLots[0].expiryDate);
-        }
-        // Fallback sur le champ produit seulement si le produit a encore du stock global
-        return (r.currentStock > 0 && r.expiryDate) ? UI.expiryBadge(r.expiryDate) : '—';
+        if (r.nextLotExpiry) return UI.expiryBadge(r.nextLotExpiry);
+        const date = StockLedger.expiryDay(r.expiryDate);
+        return (r.currentStock > 0 && date) ? UI.expiryBadge(date) : '—';
       }
     },
     { label: 'Prix Vente', render: r => UI.formatCurrency(r.salePrice) },
@@ -366,7 +333,7 @@ async function viewProductLots(productId) {
 
   const headerHtml = `
     <div style="display:flex;gap:20px;margin-bottom:15px;background:var(--surface-2);padding:10px;border-radius:8px;">
-      <div><span class="text-muted">Stock Total:</span> <strong>${qtyRayon + qtyReserve}</strong></div>
+      <div><span class="text-muted">Lots actifs :</span> <strong>${qtyRayon + qtyReserve}</strong></div>
       <div><span class="text-muted"><i data-lucide="layout-grid" style="width:14px;height:14px"></i> En Rayon:</span> <strong class="text-success">${qtyRayon}</strong></div>
       <div><span class="text-muted"><i data-lucide="box" style="width:14px;height:14px"></i> En Réserve:</span> <strong class="text-warning">${qtyReserve}</strong></div>
     </div>
@@ -440,8 +407,8 @@ window.bulkTransferAllToRayon = async function() {
     return;
   }
 
-  const allLots = await DB.dbGetAll('lots');
-  const candidates = allLots.filter(l => l.status === 'active' && l.location === 'reserve' && (l.quantity || 0) > 0);
+  const {products, lots} = await DB.readSnapshot(['products', 'lots']);
+  const candidates = reserveLotsForTransfer(products, lots);
   if (candidates.length === 0) {
     UI.toast('Aucun lot en réserve à transférer.', 'info');
     return;
@@ -461,18 +428,7 @@ window.bulkTransferAllToRayon = async function() {
     for (let i = 0; i < candidates.length; i++) {
       const lot = candidates[i];
       try {
-        lot.location = 'rayon';
-        await DB.dbPut('lots', lot);
-        await DB.dbAdd('movements', {
-          id: await DB._generateSyncSafeId(),
-          productId: lot.productId,
-          type: 'TRANSFER',
-          quantity: 0,
-          date: new Date().toISOString(),
-          reference: lot.lotNumber,
-          note: `Transfert groupé de ${lot.quantity} unités de la réserve vers le rayon`,
-          userId: DB.AppState.currentUser?.id
-        });
+        await StockLedger.transfer(lot, lot.quantity);
         transferred++;
       } catch (e) {
         console.warn('[BulkTransfer] Erreur lot ' + lot.id + ':', e);
@@ -519,35 +475,7 @@ window.submitTransferLot = async function(lotId, btn) {
       return;
     }
 
-    if (transferQty === lot.quantity) {
-      // Transfert total
-      lot.location = 'rayon';
-      await DB.dbPut('lots', lot);
-    } else {
-      // Transfert partiel : on crée un nouveau lot pour le rayon
-      lot.quantity -= transferQty;
-      await DB.dbPut('lots', lot);
-      
-      const newLot = { ...lot };
-      delete newLot.id; // nouvel ID
-      newLot.quantity = transferQty;
-      newLot.initialQuantity = transferQty;
-      newLot.location = 'rayon';
-      newLot.createdAt = new Date().toISOString();
-      await DB.dbAdd('lots', newLot);
-    }
-
-    // Traçabilité mouvement
-    await DB.dbAdd('movements', {
-      id: await DB._generateSyncSafeId(),
-      productId: lot.productId,
-      type: 'TRANSFER',
-      quantity: 0,
-      date: new Date().toISOString(),
-      reference: lot.lotNumber,
-      note: `Transfert de ${transferQty} unités de la réserve vers le rayon`,
-      userId: DB.AppState.currentUser?.id
-    });
+    await StockLedger.transfer(lot, transferQty);
 
     UI.toast('Transfert effectué avec succès', 'success');
     await viewProductLots(lot.productId); // Rafraîchit directement le contenu de la modale sans la fermer
@@ -667,196 +595,68 @@ function renderStockEntry() {
   if (window.lucide) lucide.createIcons();
 }
 
+// Même chemin pour une ligne CSV et une entrée manuelle. Une facture liée
+// n'est écrite que si le lot, le mouvement et le solde ont été validés.
+async function recordStockEntry(item, newProduct, invoice, invoiceDetails) {
+  const pid = item.productId;
+  return StockLedger.commit([pid], ctx => {
+    if (newProduct) ctx.add('products', newProduct);
+    let doc = null;
+    if (invoiceDetails) {
+      const base = invoice ? ctx.get('invoices', invoice.id) : invoiceDetails;
+      if (base.status !== 'validated' || base.paid || base.supplierId && invoiceDetails.supplierId && base.supplierId !== invoiceDetails.supplierId) {
+        throw new Error('Facture incompatible, déjà payée ou en brouillon.');
+      }
+      const line = { ...item, productName: ctx.product(pid).name, total: item.quantity * item.unitPrice };
+      const data = { ...base, items: [...(base.items || []), line], totalAmount: Number(base.totalAmount || 0) + line.total };
+      doc = invoice ? ctx.put('invoices', data) : ctx.add('invoices', data);
+    }
+    if (item.quantity > 0) StockLedger.purchase(ctx, item, doc, { note: item.note || 'Entrée stock' });
+    return doc;
+  }, { stores: ['invoices'], records: invoice ? [['invoices', invoice.id]] : [] });
+}
+
 async function submitStockEntry() {
-  const form = document.getElementById('stock-entry-form');
-  if (!form || !form.checkValidity()) { form?.reportValidity(); return; }
-
-  const data = Object.fromEntries(new FormData(form));
-
-  try {
-    let productId = parseInt(data.productId);
-
-    // Auto-create product if it does not exist
-    if (isNaN(productId)) {
-      const newName = (document.getElementById('stock-entry-product-search')?.value || '').trim();
-      if (!newName) {
-        if (window.UI) UI.toast("Veuillez sélectionner ou saisir le nom du produit", "error");
-        return;
+  return StockLedger.once('stock-entry', async () => {
+    const form = document.getElementById('stock-entry-form');
+    if (!form?.checkValidity()) { form?.reportValidity(); return; }
+    const data = Object.fromEntries(new FormData(form));
+    try {
+      const quantity = StockLedger.quantity(data.quantity);
+      const name = document.getElementById('stock-entry-product-search').value.trim();
+      let productId = Number(data.productId);
+      const purchasePrice = Number(data.purchasePrice || 0);
+      const salePrice = Number(data.salePrice || 0);
+      let newProduct;
+      if (!productId) {
+        if (!name) throw new Error('Choisissez un médicament.');
+        const existing = (await DB.dbGetAll('products')).some(p => StockLedger.key(p.name) === StockLedger.key(name));
+        if (existing) throw new Error('Ce médicament existe déjà. Sélectionnez sa fiche dans la liste.');
+        if (!await UI.confirm('Créer un nouveau médicament « ' + name + ' » avec ' + quantity + ' unités ?')) return;
+        productId = StockLedger.id();
+        newProduct = { id: productId, name, code: 'AUTO-' + productId, category: 'Non classé',
+          status: 'active', requiresPrescription: false, purchasePrice, salePrice: salePrice || purchasePrice * 1.3 };
       }
-      productId = await DB.dbAdd('products', {
-        name: newName,
-        code: 'AUTO-' + Date.now().toString().slice(-5),
-        category: 'Non classé',
-        form: '',
-        requiresPrescription: false,
-        purchasePrice: parseFloat(data.purchasePrice || 0),
-        salePrice: parseFloat(data.salePrice || data.purchasePrice || 0) * (data.salePrice ? 1 : 1.3),
-        status: 'active'
-      });
-      if (window.UI) UI.toast("Nouveau produit créé automatiquement", "info");
-    } else {
-      // ── Synchronisation bidirectionnelle : stock → fiche produit ──
-      // Si des prix ou une date sont saisis dans l'entrée stock,
-      // on met à jour la fiche produit ET tous ses lots actifs existants
-      const existingProd = await DB.dbGet('products', productId).catch(() => null);
-      if (existingProd) {
-        let prodChanged = false;
-        // Fiabilisation (signalé par l'utilisateur) : expiryDateForLots est
-        // calculé AVANT la mutation de existingProd.expiryDate ci-dessous, pour
-        // savoir si la date a réellement changé — purchasePrice/salePrice ne
-        // sont plus propagés vers les lots déjà actifs (voir même correctif
-        // dans invoices.js/products.js/suppliers.js : un lot garde le coût
-        // réellement payé à sa réception, jamais écrasé par une saisie de
-        // stock ultérieure sur le même produit — faussait Valeur Stock (Achat)
-        // de products.js).
-        const expiryChangedForLots = data.expiryDate && data.expiryDate !== existingProd.expiryDate;
-        if (data.purchasePrice && parseFloat(data.purchasePrice) > 0 && parseFloat(data.purchasePrice) !== existingProd.purchasePrice) {
-          existingProd.purchasePrice = parseFloat(data.purchasePrice);
-          prodChanged = true;
-        }
-        if (data.salePrice && parseFloat(data.salePrice) > 0 && parseFloat(data.salePrice) !== existingProd.salePrice) {
-          existingProd.salePrice = parseFloat(data.salePrice);
-          prodChanged = true;
-        }
-        if (expiryChangedForLots) {
-          existingProd.expiryDate = data.expiryDate;
-          prodChanged = true;
-        }
-        if (prodChanged) {
-          existingProd.updatedAt = Date.now();
-          await DB.dbPut('products', existingProd);
-          if (expiryChangedForLots) {
-            // Propager la date de péremption aux lots actifs existants
-            try {
-              const allLots = await DB.dbGetAll('lots');
-              const productLots = allLots.filter(l => l.productId === productId && l.status === 'active');
-              for (const lot of productLots) {
-                // Uniquement si le lot n'a pas sa propre date récente
-                if (!lot.expiryDate || lot.expiryDate === existingProd.expiryDate) {
-                  await DB.dbPut('lots', { ...lot, expiryDate: data.expiryDate, updatedAt: Date.now() });
-                }
-              }
-            } catch (cascadeErr) {
-              console.warn('[StockEntry] Erreur cascade lots:', cascadeErr);
-            }
-          }
-        }
+      const invoiceNumber = data.invoiceNumber?.trim();
+      let invoice, details;
+      if (invoiceNumber) {
+        const suppliers = await DB.dbGetAll('suppliers');
+        const supplier = suppliers.find(s => StockLedger.key(s.name) === StockLedger.key(data.supplier));
+        const matches = (await DB.dbGetAll('invoices')).filter(i => StockLedger.key(i.invoiceNumber) === StockLedger.key(invoiceNumber));
+        if (matches.length > 1) throw new Error('Plusieurs factures avec ce numéro. Vérifiez le fournisseur.');
+        invoice = matches[0];
+        details = { id: StockLedger.id(), invoiceNumber, supplierId: supplier?.id || null,
+          supplierName: data.supplier || 'Inconnu', date: StockLedger.today(), status: 'validated', createdAt: Date.now() };
       }
-    }
-    // Add lot
-    await DB.dbAdd('lots', {
-      productId,
-      lotNumber: data.lotNumber,
-      expiryDate: data.expiryDate,
-      manufactureDate: data.manufactureDate,
-      quantity: parseInt(data.quantity),
-      initialQuantity: parseInt(data.quantity),
-      receiptDate: new Date().toISOString().split('T')[0],
-      status: 'active',
-      invoiceRef: data.invoiceNumber || null,
-      location: data.location || 'rayon',
-      // Coût réellement payé pour CE lot précis (manquait déjà avant ce
-      // correctif — ce lot est créé APRÈS la cascade ci-dessus, qui ne
-      // pouvait donc jamais l'atteindre).
-      purchasePrice: parseFloat(data.purchasePrice || 0) || undefined,
-      salePrice: parseFloat(data.salePrice || 0) || undefined,
-    });
-
-    // Smart Invoice Logic
-    if (data.invoiceNumber && data.invoiceNumber.trim() !== '') {
-      try {
-        const invoices = await DB.dbGetAll('invoices');
-        const invNum = data.invoiceNumber.trim();
-        let existingInvoice = invoices.find(i => i.invoiceNumber.toLowerCase() === invNum.toLowerCase());
-        
-        const productsAll = await DB.dbGetAll('products');
-        const prod = productsAll.find(p => p.id === productId);
-        
-        const invoiceItem = {
-          productId,
-          productName: prod ? prod.name : 'Produit inconnu',
-          quantity: parseInt(data.quantity),
-          unitPrice: parseFloat(data.purchasePrice || prod?.purchasePrice || 0),
-          total: parseInt(data.quantity) * parseFloat(data.purchasePrice || prod?.purchasePrice || 0),
-          lotNumber: data.lotNumber,
-          expiryDate: data.expiryDate,
-        };
-
-        if (existingInvoice) {
-          // Append to existing invoice
-          existingInvoice.items = existingInvoice.items || [];
-          existingInvoice.items.push(invoiceItem);
-          existingInvoice.totalAmount = (existingInvoice.totalAmount || 0) + invoiceItem.total;
-          await DB.dbPut('invoices', existingInvoice);
-        } else {
-          // Create new validated invoice implicitly
-          let supId = null;
-          if (data.supplier) {
-            const suppliers = await DB.dbGetAll('suppliers');
-            const existSup = suppliers.find(s => s.name.toLowerCase() === data.supplier.toLowerCase());
-            if (existSup) supId = existSup.id;
-          }
-          await DB.dbAdd('invoices', {
-            id: await DB._generateSyncSafeId(), // évite les collisions d'id inter-appareils (voir audit factures)
-            invoiceNumber: invNum,
-            supplierId: supId,
-            supplierName: data.supplier || 'Inconnu (Saisie Libre)',
-            date: new Date().toISOString().split('T')[0],
-            status: 'validated',
-            items: [invoiceItem],
-            totalAmount: invoiceItem.total,
-            paymentMethod: '',
-            note: 'Facture générée automatiquement via l\'Entrée Stock',
-            createdAt: Date.now()
-          });
-        }
-      } catch(err) {
-        console.warn('Erreur lors de la création/maj intelligente de la facture:', err);
-      }
-    }
-
-    // Update stock
-    const stockAll = await DB.dbGetAll('stock');
-    const existing = stockAll.find(s => s.productId === productId);
-    if (existing) {
-      await DB.dbPut('stock', { ...existing, quantity: existing.quantity + parseInt(data.quantity) });
-    } else {
-      await DB.dbAdd('stock', { productId, quantity: parseInt(data.quantity), reservedQuantity: 0 });
-    }
-
-    // Movement
-    await DB.dbAdd('movements', {
-      id: await DB._generateSyncSafeId(),
-      productId,
-      type: 'ENTRY',
-      subType: 'PURCHASE',
-      quantity: parseInt(data.quantity),
-      lotNumber: data.lotNumber,
-      reference: data.lotNumber,
-      date: new Date().toISOString(),
-      userId: DB.AppState.currentUser?.id,
-      note: data.note || 'Entrée stock',
-    });
-
-    await DB.writeAudit('STOCK_ENTRY', 'stock', productId, data);
-    UI.closeModal();
-    UI.toast('Entrée stock enregistrée', 'success');
-
-    if (typeof window._softRefreshStock === 'function') {
-      await window._softRefreshStock();
-    }
-
-    // ⚡ Forcer la synchronisation immédiate vers Supabase (arrière-plan)
-    if (navigator.onLine && typeof DB.syncToSupabase === 'function') {
-      DB.syncToSupabase().catch(syncErr => {
-        console.warn('[StockEntry] Sync différée :', syncErr.message || syncErr);
-      });
-    }
-
-    Router.navigate('stock');
-  } catch (err) {
-    UI.toast('Erreur : ' + err.message, 'error');
-  }
+      await recordStockEntry({ productId, quantity, unitPrice: purchasePrice, salePrice,
+        location: data.location, expiryDate: data.expiryDate, manufactureDate: data.manufactureDate,
+        lotNumber: data.lotNumber, note: data.note }, newProduct, invoice, details);
+      await DB.writeAudit('STOCK_ENTRY', 'stock', productId, data);
+      UI.closeModal();
+      UI.toast('Entrée stock enregistrée', 'success');
+      Router.navigate('stock');
+    } catch (err) { UI.toast('Entrée refusée — ' + err.message, 'error', 7000); }
+  });
 }
 
 async function editProduct(productId) {
@@ -942,80 +742,17 @@ async function submitAdjustStock(productId, oldQty) {
     var form = document.getElementById('adjust-stock-form');
     if (!form || !form.checkValidity()) { if (form) form.reportValidity(); return; }
     var data = Object.fromEntries(new FormData(form));
-    var newQty = Math.max(0, parseInt(data.newQty) || 0);
+    var newQty = StockLedger.quantity(data.newQty, true);
     var diff = newQty - oldQty;
 
     if (diff === 0) { UI.toast('Aucun changement d\u00e9tect\u00e9', 'info'); UI.closeModal(); return; }
     if (!data.reason) { UI.toast('Veuillez s\u00e9lectionner une raison', 'warning'); return; }
 
-    // Mettre à jour le stock
-    var stockAll = await DB.dbGetAll('stock');
-    var existing = stockAll.find(function(s) { return s.productId === productId; });
-    if (existing) {
-      await DB.dbPut('stock', Object.assign({}, existing, { quantity: newQty }));
-    } else {
-      await DB.dbAdd('stock', { productId: productId, quantity: newQty, reservedQuantity: 0 });
-    }
-
-    // Synchroniser les lots — sans cela, le total agrégé change mais aucun
-    // lot ne reflète la quantité réelle, rendant le produit invisible en
-    // rayon ET en réserve au POS (message "vérifiez en réserve" trompeur).
-    try {
-      var allLots = await DB.dbGetAll('lots');
-      var prodLots = allLots.filter(function(l) {
-        return l.productId === productId && l.status === 'active' && (!l.location || l.location === 'rayon');
-      }).sort(function(a, b) {
-        return new Date(b.createdAt || b.expiryDate || 0) - new Date(a.createdAt || a.expiryDate || 0);
+    await StockLedger.commit([productId], ctx => {
+      ctx.adjust(productId, oldQty, newQty, {
+        subType: 'ADMIN_ADJUSTMENT', reference: 'ADJ-' + StockLedger.id(),
+        note: data.reason + (data.comment ? ' — ' + data.comment : '')
       });
-      if (diff > 0) {
-        if (prodLots.length > 0) {
-          prodLots[0].quantity = (prodLots[0].quantity || 0) + diff;
-          await DB.dbPut('lots', prodLots[0]);
-        } else {
-          // Aucun lot rayon actif : en créer un pour que la quantité ajoutée
-          // soit réellement vendable au lieu d'exister uniquement dans le total agrégé.
-          await DB.dbAdd('lots', {
-            productId: productId,
-            lotNumber: 'AJUST-' + Date.now(),
-            expiryDate: null,
-            quantity: diff,
-            initialQuantity: diff,
-            location: 'rayon',
-            status: 'active',
-          });
-        }
-      } else if (diff < 0) {
-        var rem = Math.abs(diff);
-        // Décrémenter le rayon en premier, puis la réserve en dernier recours,
-        // pour que le total agrégé reste cohérent avec la somme réelle des lots.
-        var reserveLots = allLots.filter(function(l) {
-          return l.productId === productId && l.status === 'active' && l.location === 'reserve';
-        });
-        var lotsToDrain = prodLots.concat(reserveLots);
-        for (var i = 0; i < lotsToDrain.length; i++) {
-          if (rem <= 0) break;
-          var take = Math.min(rem, lotsToDrain[i].quantity || 0);
-          if (take <= 0) continue;
-          lotsToDrain[i].quantity = (lotsToDrain[i].quantity || 0) - take;
-          rem -= take;
-          await DB.dbPut('lots', lotsToDrain[i]);
-        }
-      }
-    } catch (lotErr) {
-      console.warn('[AdjustStock] Sync lots :', lotErr);
-    }
-
-    // Enregistrer le mouvement
-    await DB.dbAdd('movements', {
-      id: await DB._generateSyncSafeId(),
-      productId: productId,
-      type: diff > 0 ? 'ENTRY' : 'EXIT',
-      subType: 'ADMIN_ADJUSTMENT',
-      quantity: diff,
-      date: new Date().toISOString(),
-      userId: DB.AppState.currentUser.id,
-      reference: 'ADJ-' + new Date().toISOString().split('T')[0] + '-' + productId,
-      note: data.reason + (data.comment ? ' — ' + data.comment : '')
     });
 
     // Tracer dans l'audit
@@ -1043,156 +780,17 @@ async function submitAdjustStock(productId, oldQty) {
     UI.toast('Erreur ajustement : ' + (err.message || err), 'error');
   }
 }
-
-// ── Réparation groupée des incohérences stock<->lots ──
-// Demandé par un client après avoir constaté des centaines de produits
-// affectés (voir stockMismatch dans renderStock) : corriger un par un via
-// "Ajuster le Stock" fait perdre le chiffre affiché (il faut le noter à
-// part, remettre à 0, puis le ressaisir) — impraticable à cette échelle.
-//
-// RÈGLE MÉTIER EXPLICITEMENT CONFIRMÉE PAR L'UTILISATEUR : le total
-// actuellement AFFICHÉ (stock.quantity) est celui à conserver tel quel —
-// on ne fait que recréer/ajuster les lots qui manquent derrière, jamais
-// l'inverse. Ce n'est PAS une décision arbitraire de ma part sur laquelle
-// de deux valeurs ambiguës est "la bonne" (ce que le hardening précédent
-// interdit explicitement) : c'est la règle que l'utilisateur a lui-même
-// donnée. stock.quantity n'est JAMAIS modifié par cette fonction.
+// Les anciens raccourcis restent compatibles. Le diagnostic ne modifie aucun lot.
 async function bulkRepairStockLots() {
-  if (!DB.AppState.currentUser || (!Auth.can('stock_adjust') && DB.AppState.currentUser.role !== 'admin')) {
-    UI.toast('⛔ Permission refusée — Vous n\'avez pas le droit d\'ajuster le stock.', 'error');
-    return;
-  }
-
-  const data = window._stockData || [];
-  const candidates = data.filter(p => p.stockMismatch);
-  if (candidates.length === 0) {
-    UI.toast('Aucune incohérence à corriger.', 'info');
-    return;
-  }
-
-  const ok = await UI.confirm(
-    `Réparer ${candidates.length} produit(s) ?\n\n` +
-    `Le total AFFICHÉ de chaque produit reste exactement le même qu'actuellement — ` +
-    `aucune quantité n'est perdue ni changée. Seuls les lots manquants en rayon seront recréés/ajustés ` +
-    `pour que ces produits redeviennent vendables au Point de Vente.\n\nContinuer ?`
-  );
-  if (!ok) return;
-
-  // Correctif (signalé — compte instable après une réparation, "parfois 2,
-  // parfois 7", certains produits pas vraiment corrigés) : la version
-  // précédente calculait l'écart à partir de p.currentStock/p.lotSum, un
-  // INSTANTANÉ pris au dernier chargement/rafraîchissement de la page — pas
-  // forcément l'état réel au moment exact de la réparation (un rafraîchissement
-  // en arrière-plan se déclenche à chaque écriture de lot pendant la boucle
-  // elle-même, voir _softRefreshStock plus bas). Cause du calcul faux :
-  // écart calculé sur une base déjà obsolète. Corrigé : plus aucune lecture
-  // ne vient de window._stockData au-delà de la LISTE des produits à
-  // vérifier — la quantité réelle (stock ET lots) est relue UNE FOIS, fraîche,
-  // juste avant la boucle, et le diff est recalculé pour CHAQUE produit à
-  // partir de cette lecture fraîche unique (jamais depuis l'instantané
-  // affiché). Un produit déjà correct au moment de la vérification fraîche
-  // (ex: déjà réparé par une tentative précédente) est ignoré sans écriture.
-  //
-  // Empêche aussi les rafraîchissements en arrière-plan concurrents de
-  // recalculer/afficher un compte fluctuant PENDANT la réparation — un seul
-  // rafraîchissement final, cohérent, après la fin complète de l'opération.
-  window._bulkRepairInProgress = true;
-
-  UI.showLoader(`Réparation de ${candidates.length} produit(s)...`, 120000);
-  let repaired = 0, skipped = 0, errors = 0;
-  try {
-    // Un seul chargement de stock et lots pour tout le lot de réparation
-    // (pas une lecture par produit) — garde l'opération rapide même sur des
-    // centaines de produits, comme demandé explicitement. Cette lecture
-    // UNIQUE fait foi pour tous les calculs qui suivent dans cette fonction.
-    const [allStock, allLots] = await Promise.all([
-      DB.dbGetAll('stock'),
-      DB.dbGetAll('lots'),
-    ]);
-    const freshStockMap = new Map(allStock.map(s => [s.productId, s.quantity || 0]));
-    const dateStr = new Date().toISOString().split('T')[0];
-
-    for (let i = 0; i < candidates.length; i++) {
-      const p = candidates[i];
-      try {
-        // Recalcul FRAIS à partir de la lecture unique ci-dessus — jamais
-        // depuis p.currentStock/p.lotSum (instantané potentiellement
-        // obsolète, cause du bug signalé).
-        const freshCurrentStock = freshStockMap.has(p.id) ? freshStockMap.get(p.id) : 0;
-        const freshLotSum = allLots
-          .filter(l => l.productId === p.id && l.status === 'active')
-          .reduce((s, l) => s + (l.quantity || 0), 0);
-        const diff = freshCurrentStock - freshLotSum;
-
-        if (diff === 0) {
-          // Déjà cohérent au moment de la vérification fraîche (réparé par
-          // une tentative précédente, ou jamais réellement incohérent) —
-          // ignoré sans écriture, jamais de double correction.
-          skipped++;
-          continue;
-        }
-
-        if (diff > 0) {
-          const rayonLot = allLots.find(l => l.productId === p.id && l.status === 'active' && (!l.location || l.location === 'rayon'));
-          if (rayonLot) {
-            rayonLot.quantity = (rayonLot.quantity || 0) + diff;
-            await DB.dbPut('lots', rayonLot);
-          } else {
-            const newLotId = await DB.dbAdd('lots', {
-              productId: p.id,
-              lotNumber: 'REPAIR-' + dateStr + '-' + p.id,
-              expiryDate: p.expiryDate || null,
-              quantity: diff,
-              initialQuantity: diff,
-              location: 'rayon',
-              status: 'active',
-            });
-            allLots.push({ id: newLotId, productId: p.id, quantity: diff, status: 'active', location: 'rayon' });
-          }
-        } else if (diff < 0) {
-          let rem = Math.abs(diff);
-          const prodLots = allLots
-            .filter(l => l.productId === p.id && l.status === 'active')
-            .sort((a, b) => (a.location === 'reserve' ? 1 : 0) - (b.location === 'reserve' ? 1 : 0));
-          for (const lot of prodLots) {
-            if (rem <= 0) break;
-            const take = Math.min(rem, lot.quantity || 0);
-            if (take <= 0) continue;
-            lot.quantity -= take;
-            rem -= take;
-            await DB.dbPut('lots', lot);
-          }
-        }
-        await DB.writeAudit('BULK_STOCK_REPAIR', 'stock', p.id, {
-          productName: p.name, previousLotSum: freshLotSum, targetQuantity: freshCurrentStock, diff,
-          repairedBy: DB.AppState.currentUser?.name || DB.AppState.currentUser?.username,
-        });
-        repaired++;
-      } catch (e) {
-        console.warn('[BulkRepair] Erreur produit ' + p.id + ':', e);
-        errors++;
-      }
-      // Laisse respirer l'UI toutes les 20 itérations — évite tout blocage
-      // visible sur des centaines de produits (signalé explicitement).
-      if (i % 20 === 0) await new Promise(r => setTimeout(r, 0));
-    }
-  } finally {
-    UI.hideLoader();
-    window._bulkRepairInProgress = false;
-  }
-
-  UI.toast(
-    `${repaired} produit(s) réparé(s)` +
-    (skipped > 0 ? `, ${skipped} déjà correct(s) (ignoré(s))` : '') +
-    (errors > 0 ? `, ${errors} erreur(s) — voir la console` : '') + '.',
-    errors > 0 ? 'warning' : 'success', 6000
-  );
-
-  if (navigator.onLine && typeof DB.syncToSupabase === 'function') {
-    DB.syncToSupabase().catch(() => {});
-  }
-
-  Router.navigate('stock');
+  await window._softRefreshStock();
+  const rows = (window._stockData || []).filter(p => p.stockMismatch);
+  const select = document.getElementById('stock-filter-status');
+  if (select) { select.value = 'mismatch'; filterStock(); }
+  const missing = document.getElementById('stock-unlinked');
+  const details = missing?.querySelector('details');
+  if (details) details.open = true;
+  UI.toast(rows.length + ' écart(s) sur fiche, ' + (missing?.dataset.count || 0) +
+    ' référence(s) sans fiche. Aucune quantité modifiée.', 'info', 7000);
 }
 window.bulkRepairStockLots = bulkRepairStockLots;
 
@@ -1214,6 +812,7 @@ window.importStockCsv = async function(event) {
   UI.closeModal();
   const reader = new FileReader();
   reader.onload = async (e) => {
+    let importedCount = 0, lineNumber = 1;
     try {
       UI.toast('Importation et analyse en cours...', 'info');
       const text = e.target.result;
@@ -1224,7 +823,7 @@ window.importStockCsv = async function(event) {
       // Support virgule ET point-virgule comme séparateur
       const firstLine = lines[0];
       const delimiter = firstLine.includes(';') ? ';' : ',';
-      const headers = firstLine.split(delimiter).map(h => h.trim().toLowerCase());
+      const headers = StockLedger.csvRow(firstLine, delimiter).map(h => h.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
       const mapCol = (names) => {
         for (let n of names) {
           const idx = headers.findIndex(h => h.includes(n));
@@ -1244,7 +843,7 @@ window.importStockCsv = async function(event) {
       const cRx       = mapCol(['rx']);
       const cLot      = mapCol(['lot', 'lotnumber']);
       const cExpiry   = mapCol(['peremption', 'expiry', 'expiration']);
-      const cQty      = mapCol(['quantite', 'quantité', 'qty', 'quantity']);
+      const cQty = headers.findIndex(h => ['quantite', 'qty', 'quantity', 'qte', 'quantite recue'].includes(h));
       const cLocation = mapCol(['location', 'emplacement', 'reserve']);
       const cInvoice  = mapCol(['invoice', 'facture']);
       const cSupplier = mapCol(['supplier', 'fournisseur']);
@@ -1257,19 +856,16 @@ window.importStockCsv = async function(event) {
       const invoicesAll = await DB.dbGetAll('invoices');
       const suppliersAll = await DB.dbGetAll('suppliers');
 
-      let importedCount = 0;
       let newProductsCount = 0;
-      let newInvoicesCount = 0;
-
       for (let i = 1; i < lines.length; i++) {
-        const cols = lines[i].split(delimiter).map(c => c.trim().replace(/^"|"$/g, ''));
-        if (cols.length < 2) continue;
-
+        lineNumber = i + 1;
+        const cols = StockLedger.csvRow(lines[i], delimiter);
+        if (cols.length !== headers.length) throw new Error('Colonnes CSV incorrectes');
         const pName = cols[cName];
-        if (!pName) continue;
+        if (!pName) throw new Error('Nom manquant');
 
         // Quantité : on accepte 0 pour créer le produit sans lot
-        const qty = Math.max(0, parseInt(cols[cQty]) || 0);
+        const qty = StockLedger.quantity(cols[cQty], true);
 
         const buyPrice  = cBuyPrice  !== -1 ? (parseFloat(cols[cBuyPrice])  || 0) : 0;
         const sellPrice = cSellPrice !== -1 ? (parseFloat(cols[cSellPrice]) || 0) : 0;
@@ -1279,7 +875,7 @@ window.importStockCsv = async function(event) {
         const lotNumber = cLot !== -1 && cols[cLot] ? cols[cLot] : '';
         // Conversion date : accepte YYYY-MM-DD ou nombre Excel (ex: 46023)
         let rawExpiry   = cExpiry !== -1 && cols[cExpiry] ? cols[cExpiry].trim() : '';
-        let expiryStr   = '2099-12-31';
+        let expiryStr = null;
         if (rawExpiry) {
           if (/^\d{5,6}$/.test(rawExpiry)) {
             // Numéro de série Excel → date ISO
@@ -1299,131 +895,38 @@ window.importStockCsv = async function(event) {
         const supplierName = cSupplier !== -1 && cols[cSupplier] ? cols[cSupplier] : null;
 
         // 1. Trouver ou Créer le Produit
-        let prod = productsAll.find(p => p.name.toLowerCase() === pName.toLowerCase());
-        if (!prod) {
-          // Utiliser le code du CSV si présent, sinon en générer un
-          const codeVal = (cCode !== -1 && cols[cCode]) ? cols[cCode] : (pName.substring(0,3).toUpperCase() + Date.now().toString().slice(-5));
-          const newProd = {
-            name: pName,
-            dci:      cDci   !== -1 ? cols[cDci]   : '',
-            brand:    cBrand !== -1 ? cols[cBrand]  : '',
-            form:     cForm  !== -1 ? cols[cForm]   : '',
-            code: codeVal,
-            category: category,
-            rayon:    category,
-            salePrice:     sellPrice,
-            purchasePrice: buyPrice,
-            requiresPrescription: requiresRx,
-            minStock: (window._defaultMinStock ? window._defaultMinStock() : 10),
-            status: 'active'
-          };
-          const prodId = await DB.dbAdd('products', newProd);
-          prod = { ...newProd, id: prodId };
-          productsAll.push(prod);
-          newProductsCount++;
-        } else {
-          // Mettre à jour les prix si le produit existe déjà et que les prix ont changé
-          if ((sellPrice > 0 && prod.salePrice !== sellPrice) || (buyPrice > 0 && prod.purchasePrice !== buyPrice)) {
-            prod.salePrice = sellPrice || prod.salePrice;
-            prod.purchasePrice = buyPrice || prod.purchasePrice;
-            await DB.dbPut('products', prod);
-          }
-        }
-
-        // Si la quantité est 0, on crée juste le produit et on passe au suivant
-        if (qty <= 0) { newProductsCount > 0 && (newProductsCount = newProductsCount); continue; }
-
-        // 2. Créer ou Mettre à jour la Facture (Smart Invoice)
-        if (invoiceNum) {
-          let inv = invoicesAll.find(inv => inv.invoiceNumber.toLowerCase() === invoiceNum.toLowerCase());
-          const invoiceItem = {
-            productId: prod.id,
-            productName: prod.name,
-            quantity: qty,
-            unitPrice: buyPrice || prod.purchasePrice || 0,
-            total: qty * (buyPrice || prod.purchasePrice || 0),
-            lotNumber: lotNumber,
-            expiryDate: expiryStr
-          };
-
-          if (inv) {
-            inv.items = inv.items || [];
-            inv.items.push(invoiceItem);
-            inv.totalAmount = (inv.totalAmount || 0) + invoiceItem.total;
-            await DB.dbPut('invoices', inv);
-          } else {
-            let supId = null;
-            if (supplierName) {
-              const sup = suppliersAll.find(s => s.name.toLowerCase() === supplierName.toLowerCase());
-              if (sup) supId = sup.id;
-            }
-            inv = {
-              id: await DB._generateSyncSafeId(), // évite les collisions d'id inter-appareils (voir audit factures)
-              invoiceNumber: invoiceNum,
-              supplierId: supId,
-              supplierName: supplierName || 'Import CSV',
-              date: new Date().toISOString().split('T')[0],
-              status: 'validated',
-              items: [invoiceItem],
-              totalAmount: invoiceItem.total,
-              paymentMethod: '',
-              note: 'Import automatique depuis CSV Stock',
-              createdAt: Date.now()
-            };
-            const invId = await DB.dbAdd('invoices', inv);
-            inv.id = invId;
-            invoicesAll.push(inv);
-            newInvoicesCount++;
-          }
-        }
-
-        // 3. Créer le Lot
-        await DB.dbAdd('lots', {
-          productId: prod.id,
-          lotNumber: lotNumber,
-          expiryDate: expiryStr,
-          quantity: qty,
-          initialQuantity: qty,
-          receiptDate: new Date().toISOString().split('T')[0],
-          status: 'active',
-          invoiceRef: invoiceNum || null,
-          location: location
-        });
-
-        // 4. Mettre à jour le Stock total
-        const stockAll = await DB.dbGetAll('stock');
-        const existingStock = stockAll.find(s => s.productId === prod.id);
-        if (existingStock) {
-          await DB.dbPut('stock', { ...existingStock, quantity: existingStock.quantity + qty });
-        } else {
-          await DB.dbAdd('stock', { productId: prod.id, quantity: qty, reservedQuantity: 0 });
-        }
-
-        // 5. Mouvement
-        await DB.dbAdd('movements', {
-          id: await DB._generateSyncSafeId(),
-          productId: prod.id,
-          type: 'ENTRY',
-          subType: 'PURCHASE',
-          quantity: qty,
-          lotNumber: lotNumber,
-          reference: invoiceNum || 'CSV',
-          date: new Date().toISOString(),
-          userId: DB.AppState.currentUser?.id,
-          note: 'Import CSV'
-        });
-
-        importedCount++;
+        const code = cCode < 0 ? '' : cols[cCode];
+        const byName = productsAll.filter(p => StockLedger.key(p.name) === StockLedger.key(pName));
+        const matches = code ? productsAll.filter(p => StockLedger.key(p.code) === StockLedger.key(code)) : byName;
+        if (matches.length > 1 || (code && !matches.length && byName.length) ||
+            (matches.length && !byName.includes(matches[0]))) throw new Error('Code ou nom ambigu pour ' + pName);
+        const prod = matches[0];
+        const pid = prod?.id ?? StockLedger.id();
+        const newProd = prod ? null : { id: pid, code: code || 'AUTO-' + pid, name: pName,
+          dci: cols[cDci] || '', brand: cols[cBrand] || '', form: cols[cForm] || '', category,
+          salePrice: sellPrice, purchasePrice: buyPrice, requiresPrescription: requiresRx,
+          minStock: _defaultMinStock(), status: 'active' };
+        const invoices = invoiceNum && qty ? invoicesAll.filter(i => StockLedger.key(i.invoiceNumber) === StockLedger.key(invoiceNum)) : [];
+        if (invoices.length > 1) throw new Error('Numéro de facture ambigu.');
+        const details = invoiceNum && qty ? { id: StockLedger.id(), invoiceNumber: invoiceNum,
+          supplierId: suppliersAll.find(s => StockLedger.key(s.name) === StockLedger.key(supplierName))?.id || null,
+          supplierName: supplierName || 'Import CSV', date: StockLedger.today(), status: 'validated', createdAt: Date.now() } : null;
+        const savedInvoice = await recordStockEntry({ productId: pid, quantity: qty,
+          unitPrice: buyPrice || prod?.purchasePrice || 0, salePrice: sellPrice, lotNumber,
+          expiryDate: expiryStr, location, note: 'Import CSV' }, newProd, invoices[0], details);
+        if (newProd) { productsAll.push(newProd); newProductsCount++; }
+        if (savedInvoice && !invoices.length) invoicesAll.push(savedInvoice);
+        if (qty > 0) importedCount++;
       }
 
       UI.toast(`Import réussi : ${importedCount} lots avec stock, ${newProductsCount} produits créés/mis à jour`, 'success');
-      document.getElementById('import-stock-file').value = '';
+      if (event.target) event.target.value = '';
       if (typeof DB.syncToSupabase === 'function') DB.syncToSupabase();
       Router.navigate('stock');
 
     } catch (err) {
-      UI.toast(err.message || 'Erreur lors de la lecture du fichier', 'error');
-      document.getElementById('import-stock-file').value = '';
+      UI.toast('Import arrêté à la ligne ' + lineNumber + ' — ' + err.message + '. Lots déjà enregistrés : ' + importedCount, 'error', 9000);
+      if (event.target) event.target.value = '';
     }
   };
   reader.readAsText(file);
@@ -1466,7 +969,14 @@ window.filterStockEntryProducts = function(query) {
   if (!resultsDiv) return;
   
   // Update productId to empty if user is typing manually
-  document.getElementById('stock-entry-product-id').value = '';
+  const selectedId = document.getElementById('stock-entry-product-id');
+  if (selectedId.value) {
+    for (const name of ['lotNumber', 'expiryDate', 'purchasePrice', 'salePrice', 'supplier']) {
+      const input = document.querySelector('#stock-entry-form [name="' + name + '"]');
+      if (input) input.value = '';
+    }
+  }
+  selectedId.value = '';
   
   if (!query || query.length < 2) {
     resultsDiv.style.display = 'none';
@@ -1528,76 +1038,20 @@ window.selectStockEntryProduct = async function(id, label) {
     } catch(e) {}
   }
 
-  try {
-    const lots = await DB.dbGetAll('lots');
-    const activeLots = lots.filter(l => l.productId == id && l.status === 'active' && l.lotNumber && l.expiryDate);
-    if (activeLots.length > 0) {
-      activeLots.sort((a,b) => new Date(b.receiptDate || 0) - new Date(a.receiptDate || 0));
-      const recentLot = activeLots[0];
-      if (getF('lotNumber') && !getF('lotNumber').value) getF('lotNumber').value = recentLot.lotNumber;
-      if (getF('expiryDate') && !getF('expiryDate').value) getF('expiryDate').value = recentLot.expiryDate;
-    } else {
-      if (getF('expiryDate') && !getF('expiryDate').value && prod && prod.expiryDate) {
-        getF('expiryDate').value = prod.expiryDate;
-      }
-    }
-  } catch(e) {}
 };
 
 window._softRefreshStock = async function() {
-  // Correctif (signalé — compte d'incohérences instable pendant une
-  // réparation groupée) : chaque écriture de lot pendant
-  // bulkRepairStockLots() déclenche normalement ce rafraîchissement
-  // (notifyMutation -> _uiRefreshTimer, db.js), recalculant
-  // window._stockData à partir d'un état PARTIELLEMENT réparé — d'où un
-  // compte qui semblait fluctuer sans raison pendant l'opération. Suspendu
-  // le temps de la réparation groupée ; un seul rafraîchissement cohérent
-  // a lieu à la fin (Router.navigate('stock') dans bulkRepairStockLots).
   if (window._bulkRepairInProgress) return;
   if (document.getElementById('stock-table-container')) {
-    const [products, stockAll, lots] = await Promise.all([
-      DB.dbGetAll('products'),
-      DB.dbGetAll('stock'),
-      DB.dbGetAll('lots'),
-    ]);
-    const stockMap = {};
-    stockAll.forEach(s => { stockMap[s.productId] = s; });
-    const lotsMap = {};
-    const hasAnyLotSet = new Set(); // voir renderStock() — même distinction
-    lots.forEach(l => {
-      hasAnyLotSet.add(l.productId);
-      if (l.status === 'active') {
-        if (!lotsMap[l.productId]) lotsMap[l.productId] = [];
-        lotsMap[l.productId].push(l);
-      }
-    });
-    const stockData = products.map(p => {
-      const pLots = lotsMap[p.id] || [];
-      let qtyRayon = 0, qtyReserve = 0;
-      pLots.forEach(l => {
-        if (!l.location || l.location === 'rayon') qtyRayon += (l.quantity || 0);
-        else qtyReserve += (l.quantity || 0);
-      });
-      const currentStock = stockMap[p.id]?.quantity || 0;
-      return {
-        ...p,
-        currentStock,
-        reservedQty: stockMap[p.id]?.reservedQuantity || 0,
-        lots: pLots,
-        qtyRayon,
-        qtyReserve,
-        // Garde le même calcul que renderStock() (voir plus haut) pour que
-        // le filtre "Incohérence stock/lots" reste cohérent après ce
-        // rafraîchissement léger, pas seulement au premier chargement.
-        stockMismatch: hasAnyLotSet.has(p.id) && (qtyRayon + qtyReserve) !== currentStock,
-        lotSum: qtyRayon + qtyReserve,
-      };
-    });
+    const {products, stock:stockAll, lots, settings} = await DB.readSnapshot(['products','stock','lots','settings']);
+    if (!document.getElementById('stock-table-container')) return;
+    stockDiagnostics(products, stockAll, lots);
+    const stockData = buildStockRows(products, stockAll, lots, settings || []);
     window._stockData = stockData;
     
     // Update stats bar if it exists
     const inStock = stockData.filter(p => p.currentStock > 0).length;
-    const ruptures = stockData.filter(p => p.currentStock === 0).length;
+    const ruptures = stockData.filter(p => p.confirmedZero).length;
     const lowStock = stockData.filter(p => p.currentStock > 0 && p.currentStock <= p.minStock).length;
     const alertExpiry = lots.filter(l => {
       const days = UI.daysUntilExpiry(l.expiryDate);
@@ -1605,8 +1059,12 @@ window._softRefreshStock = async function() {
     }).length;
     
     const statsVals = document.querySelectorAll('.stats-bar .stat-val');
-    if (statsVals.length >= 5) {
-      statsVals[0].textContent = products.length;
+    if (statsVals.length >= 7) {
+      statsVals[0].textContent = stockData.length;
+      const mismatch = stockData.filter(p => p.stockMismatch).length;
+      document.getElementById('stock-mismatch').style.display = mismatch ? '' : 'none';
+      statsVals[5].textContent = mismatch;
+      statsVals[6].textContent = stockData.filter(p => p.uninitialized).length;
       statsVals[1].textContent = inStock;
       statsVals[2].textContent = lowStock;
       statsVals[3].textContent = ruptures;
@@ -1627,7 +1085,7 @@ window.exportStockPDF = function() {
     const row = [
       p.code,
       p.name,
-      p.currentStock.toString(),
+      p.stockMismatch ? 'À vérifier' : String(p.currentStock ?? 'Non initialisé'),
       p.qtyRayon.toString(),
       p.qtyReserve.toString()
     ];

@@ -21,179 +21,52 @@ function _defaultMinStock() {
 // part dans l'app tant que chaque fallback restait figé à 10.
 window._defaultMinStock = _defaultMinStock;
 
-async function deduplicateProducts() {
-  try {
-    const products = await DB.dbGetAll('products');
-    const nameGroups = {};
-    
-    // Regrouper par nom insensible à la casse et aux espaces superflus
-    products.forEach(p => {
-      if (!p.name) return;
-      const key = p.name.trim().toLowerCase();
-      if (!nameGroups[key]) nameGroups[key] = [];
-      nameGroups[key].push(p);
-    });
-    
-    let hasChanges = false;
-    
-    // Charger tous les bons de commande en mémoire une seule fois
-    const purchaseOrders = await DB.dbGetAll('purchaseOrders') || [];
-    const modifiedPOs = new Map();
 
-    for (const key in nameGroups) {
-      const group = nameGroups[key];
-      if (group.length <= 1) continue;
-      
-      // Calculer le score de complétion pour chaque produit du groupe
-      const scored = group.map(p => {
-        let score = 0;
-        const fields = [
-          'code', 'genericName', 'brand', 'form', 'category', 'subcategory',
-          'purchasePrice', 'salePrice', 'expiryDate', 'barcode', 'minStock',
-          'maxStock', 'location', 'supplier', 'lab', 'requiresPrescription',
-          'isControlled', 'notes', 'image'
-        ];
-        fields.forEach(f => {
-          if (p[f] !== undefined && p[f] !== null && p[f] !== '' && p[f] !== 0 && p[f] !== false) {
-            score++;
-          }
-        });
-        return { product: p, score: score };
-      });
-      
-      // Trier par score décroissant
-      scored.sort((a, b) => b.score - a.score);
-      
-      const master = scored[0].product;
-      const slaves = scored.slice(1).map(s => s.product);
-      
-      for (const slave of slaves) {
-        console.log(`[Deduplication] Fusion de ${slave.name} (ID: ${slave.id}) vers Master ${master.name} (ID: ${master.id})`);
-        
-        // 1. Lots
-        const slaveLots = await DB.dbGetAll('lots', 'productId', slave.id) || [];
-        for (const lot of slaveLots) {
-          lot.productId = master.id;
-          lot._synced = false;
-          lot._updatedAt = Date.now();
-          await DB.dbPut('lots', lot);
-        }
-        
-        // 2. Mouvements
-        const slaveMovements = await DB.dbGetAll('movements', 'productId', slave.id) || [];
-        for (const mov of slaveMovements) {
-          mov.productId = master.id;
-          mov._synced = false;
-          mov._updatedAt = Date.now();
-          await DB.dbPut('movements', mov);
-        }
-        
-        // 3. Stock
-        const slaveStock = await DB.dbGet('stock', slave.id);
-        if (slaveStock) {
-          const masterStock = await DB.dbGet('stock', master.id) || { productId: master.id, quantity: 0, reservedQuantity: 0 };
-          masterStock.quantity = (masterStock.quantity || 0) + (slaveStock.quantity || 0);
-          masterStock.reservedQuantity = (masterStock.reservedQuantity || 0) + (slaveStock.reservedQuantity || 0);
-          masterStock._synced = false;
-          masterStock._updatedAt = Date.now();
-          await DB.dbPut('stock', masterStock);
-          await DB.dbDelete('stock', slave.id);
-        }
-        
-        // 4. SaleItems (Filtrage à la source via index productId — ultra performant)
-        const slaveSaleItems = await DB.dbGetAll('saleItems', 'productId', slave.id) || [];
-        for (const si of slaveSaleItems) {
-          si.productId = master.id;
-          si._synced = false;
-          si._updatedAt = Date.now();
-          await DB.dbPut('saleItems', si);
-        }
-        
-        // 5. PurchaseOrders
-        purchaseOrders.forEach(po => {
-          let poChanged = false;
-          if (po.items && Array.isArray(po.items)) {
-            po.items.forEach(it => {
-              if (it.productId === slave.id) {
-                it.productId = master.id;
-                poChanged = true;
-              }
-            });
-          }
-          if (poChanged) {
-            po._synced = false;
-            po._updatedAt = Date.now();
-            modifiedPOs.set(po.id, po);
-          }
-        });
-        
-        // 6. Désactiver définitivement le produit esclave (soft delete pour Supabase)
-        // car si on fait un dbDelete local immédiat, l'appareil n'enverra rien à Supabase
-        // et le doublon réapparaîtra au prochain pull depuis Supabase.
-        slave.status = 'inactive';
-        slave._synced = false;
-        slave._updatedAt = Date.now();
-        await DB.dbPut('products', slave);
-        hasChanges = true;
-      }
-    }
+// Le champ de la fiche et la péremption du lot ont deux sources distinctes.
+function catalogueExpiryBadge(product, nextLotExpiry) {
+  const date = nextLotExpiry || StockLedger.expiryDay(product.expiryDate);
+  if (!date) return '<span class="text-muted">—</span>';
+  const badge = UI.expiryBadge ? UI.expiryBadge(date) : date;
+  return nextLotExpiry ? badge : badge + ' <small class="text-muted">Fiche</small>';
+}
 
-    // Sauvegarder les PO modifiés en bloc
-    if (modifiedPOs.size > 0) {
-      for (const po of modifiedPOs.values()) {
-        await DB.dbPut('purchaseOrders', po);
-      }
-      console.log(`[Deduplication] ${modifiedPOs.size} bons de commande mis à jour.`);
-    }
-
-    if (hasChanges) {
-      console.log('[Deduplication] Doublons résolus avec succès.');
-      // Lancer un push pour propager les modifications
-      if (window.NM && typeof window.NM.requestSync === 'function') {
-        window.NM.requestSync();
-      }
-    }
-  } catch (err) {
-    console.error('[Deduplication] Erreur lors de la déduplication :', err);
-  }
+function catalogueExpiryFields(product, next) {
+  const ownDate = StockLedger.expiryDay(product.expiryDate);
+  const field = `<label for="edit-catalogue-expiry">Péremption de la fiche</label>
+    <input type="date" id="edit-catalogue-expiry" name="${next ? 'catalogueExpiryDate' : 'expiryDate'}"
+      class="form-control" value="${ownDate}">`;
+  if (!next) return field;
+  const label = document.createElement('span');
+  label.textContent = next.lot.lotNumber || 'sans numéro';
+  return `<label for="edit-lot-expiry">Péremption du lot ${label.innerHTML}</label>
+    <input type="date" id="edit-lot-expiry" name="expiryDate" class="form-control" value="${next.date}" readonly>
+    <small class="text-muted">Lot actif qui expire en premier. Sa date est en lecture seule.</small>
+    <details style="margin-top:6px">
+      <summary>Modifier la date de la fiche</summary>
+      ${field}
+      <small class="text-muted">Cette date ne modifie aucun lot.</small>
+    </details>`;
 }
 
 async function renderProducts(container) {
   UI.loading(container, 'Chargement des produits...');
   
-  const [products, stockData, lotsAll] = await Promise.all([
-    DB.dbGetAll('products'),
-    DB.dbGetAll('stock'),
-    DB.dbGetAll('lots'),
-  ]);
+  const {products, stock:stockData, lots:lotsAll} = await DB.readSnapshot(['products','stock','lots']);
+  const missing = StockLedger.unlinked(products, stockData, lotsAll).length;
 
-  // Indexer les lots actifs avec stock > 0 par productId
-  const lotsMapProd = {};
-  lotsAll.forEach(l => {
-    if (l.status === 'active' && (l.quantity || 0) > 0 && l.expiryDate) {
-      if (!lotsMapProd[l.productId]) lotsMapProd[l.productId] = [];
-      lotsMapProd[l.productId].push(l.expiryDate);
+  const describe = StockLedger.stockIndex(stockData, lotsAll);
+  let valAchat = 0, valVente = 0, rupture = 0, uninitialized = 0;
+  const enrichedProducts = products.map(p => {
+    const info = describe(p);
+    if (p.status !== 'inactive') {
+      const qty = info.currentStock ?? 0;
+      valAchat += parseFloat(p.purchasePrice || p.prixAchat || 0) * qty;
+      valVente += parseFloat(p.salePrice || p.price || p.prixVente || 0) * qty;
+      if (info.confirmedZero) rupture++;
+      if (info.uninitialized) uninitialized++;
     }
-  });
-
-  // KPIs Inventaire — calcul local. Exclut les produits "inactifs" : le
-  // filtre du tableau juste en dessous (#prod-status) les libelle lui-même
-  // "Inactifs (Supprimés)" et les exclut par défaut — sans ce même filtre
-  // ici, ces cartes comptaient la valeur de produits que cette page traite
-  // partout ailleurs (tableau, import/export) comme supprimés, gonflant
-  // Achat/Vente/Profit au-dessus de la réalité (écart constaté avec la
-  // carte équivalente de Métriques, qui exclut déjà les inactifs).
-  const activeProducts = products.filter(p => p.status !== 'inactive');
-  const stockMap = {};
-  stockData.forEach(s => { stockMap[s.productId] = s.quantity || 0; });
-  let valAchat = 0, valVente = 0, rupture = 0;
-  activeProducts.forEach(p => {
-    const qty = stockMap[p.id] || 0;
-    const pa = parseFloat(p.purchasePrice || p.prixAchat || 0);
-    const pv = parseFloat(p.salePrice || p.price || p.prixVente || 0);
-    valAchat += pa * qty;
-    valVente += pv * qty;
-    if (qty <= 0) rupture++;
+    return { ...p, _closestExpiry: info.nextLotExpiry, _matchesRupture: info.matchesRupture, _confirmedZero: info.confirmedZero,
+      _uninitialized: info.uninitialized, _stockMismatch: info.stockMismatch };
   });
   const profit = valVente - valAchat;
 
@@ -201,7 +74,7 @@ async function renderProducts(container) {
     <div class="page-header">
       <div>
         <h1 class="page-title">Catalogue Produits</h1>
-        <p class="page-subtitle">${activeProducts.length} produits référencés</p>
+        <p class="page-subtitle">${products.filter(p => p.status !== 'inactive').length} produits référencés</p>
       </div>
       <div class="header-actions">
         ${Auth.can('products_import') ? `<button class="btn btn-secondary" onclick="showImportModal()"><i data-lucide="upload"></i> Importer</button>` : ''}
@@ -213,6 +86,7 @@ async function renderProducts(container) {
         ${Auth.can('products_create') ? `<button class="btn btn-primary" onclick="showAddProduct()"><i data-lucide="plus"></i> Nouveau Produit</button>` : ''}
       </div>
     </div>
+    ${missing ? `<p style="color:var(--danger)">${missing} référence(s) de stock sans fiche. Consultez « Vérifier les écarts » dans la gestion des stocks avant de recréer un produit.</p>` : ''}
 
     <!-- Dashboard Inventaire KPIs -->
     <div class="kpi-grid" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); margin-bottom: 16px;">
@@ -228,10 +102,16 @@ async function renderProducts(container) {
         <div class="kpi-icon" style="background:rgba(142,68,173,0.1);color:#8E44AD"><i data-lucide="trending-up"></i></div>
         <div class="kpi-info"><div class="kpi-value">${UI.formatCurrency(profit)}</div><div class="kpi-label">Profit Potentiel</div></div>
       </div>` : ''}
-      <div class="kpi-card">
+      <button type="button" class="kpi-card" style="cursor:pointer;text-align:left"
+        title="Stock enregistré à zéro"
+        onclick="document.getElementById('prod-status').value='confirmed';filterProducts()">
         <div class="kpi-icon" style="background:${rupture > 0 ? 'rgba(214,59,59,0.1)' : 'rgba(30,132,73,0.1)'};color:${rupture > 0 ? '#D63B3B' : '#1E8449'}"><i data-lucide="alert-circle"></i></div>
-        <div class="kpi-info"><div class="kpi-value" style="color:${rupture > 0 ? 'var(--danger)' : 'inherit'}">${rupture}</div><div class="kpi-label">En Rupture</div></div>
-      </div>
+        <div class="kpi-info"><div class="kpi-value" style="color:${rupture > 0 ? 'var(--danger)' : 'inherit'}">${rupture}</div><div class="kpi-label">Ruptures confirmées</div></div>
+      </button>
+      <button type="button" class="kpi-card" style="cursor:pointer;text-align:left"
+        onclick="document.getElementById('prod-status').value='uninitialized';filterProducts()">
+        <div class="kpi-info"><div class="kpi-value">${uninitialized}</div><div class="kpi-label">Sans stock initial</div></div>
+      </button>
     </div>
 
     <div class="filter-bar">
@@ -267,21 +147,15 @@ async function renderProducts(container) {
       </select>
       <select id="prod-status" class="filter-select" onchange="filterProducts()">
         <option value="active" selected>Statut : Actifs</option>
+        <option value="rupture">Rupture (y compris sans stock initial)</option>
+        <option value="confirmed">Rupture confirmée (stock à zéro)</option>
+        <option value="uninitialized">Sans stock initial</option>
         <option value="inactive">Statut : Inactifs (Supprimés)</option>
         <option value="all">Statut : Tous</option>
       </select>
     </div>
     <div id="prod-table-container"></div>
   `;
-
-  // Calculer la date la plus proche des lots actifs pour chaque produit
-  const enrichedProducts = products.map(p => {
-    const dates = lotsMapProd[p.id] || [];
-    const closestExpiry = dates.length > 0
-      ? dates.sort((a, b) => new Date(a) - new Date(b))[0]
-      : null;
-    return { ...p, _closestExpiry: closestExpiry };
-  });
 
   window._productsData = enrichedProducts;
   window._selectedProductIds = new Set(); // init sélection vide
@@ -322,6 +196,10 @@ function filterProducts() {
   
   if (status === 'active') {
     data = data.filter(p => p.status !== 'inactive');
+  } else if (status === 'confirmed') {
+    data = data.filter(p => p.status !== 'inactive' && p._confirmedZero);
+  } else if (status === 'rupture' || status === 'uninitialized') {
+    data = data.filter(p => p.status !== 'inactive' && (status === 'rupture' ? p._matchesRupture : p._uninitialized));
   } else if (status === 'inactive') {
     data = data.filter(p => p.status === 'inactive');
   }
@@ -411,14 +289,13 @@ function renderProductsTable(data) {
       let badges = r.requiresPrescription ? '<span class="badge badge-warning">Rx</span>' : '<span class="badge badge-success">OTC</span>';
       if (r.isControlled) badges += ` <span class="badge badge-danger" title="${r.controlledClass || 'Substance Contrôlée'}">SC</span>`;
       if (r.status === 'inactive') badges += ' <span class="badge badge-danger">Inactif</span>';
+      else if (r._stockMismatch) badges += ' <span class="badge badge-warning">Stock à vérifier</span>';
+      else if (r._uninitialized) badges += ' <span class="badge badge-neutral">Sans stock initial</span>';
+      else if (r._matchesRupture) badges += ' <span class="badge badge-danger">Rupture</span>';
       return badges;
     }},
     { label: 'Prix Vente', render: r => `<strong>${UI.formatCurrency(r.salePrice)}</strong>` },
-    { label: 'Prochain Lot Exp.', render: r => {
-      if (r._closestExpiry) return UI.expiryBadge ? UI.expiryBadge(r._closestExpiry) : r._closestExpiry;
-      if (r.expiryDate) return '<span class="text-muted" title="Aucun stock actif — date historique">' + (UI.expiryBadge ? UI.expiryBadge(r.expiryDate) : r.expiryDate) + ' ⊘</span>';
-      return '<span class="text-muted">—</span>';
-    }},
+    { label: 'Péremption', render: r => catalogueExpiryBadge(r, r._closestExpiry) },
   ];
 
   if (Auth.can('products_view_purchase_price')) {
@@ -621,9 +498,10 @@ async function bulkEditProducts() {
   const ids = [...(window._selectedProductIds || [])];
   if (!ids.length) return;
 
-  const [suppliers, products] = await Promise.all([
+  const [suppliers, products, lotLists] = await Promise.all([
     DB.dbGetAll('suppliers'),
-    Promise.all(ids.map(id => DB.dbGet('products', id)))
+    Promise.all(ids.map(id => DB.dbGet('products', id))),
+    Promise.all(ids.map(id => DB.dbGetAll('lots', 'productId', id)))
   ]);
 
   const FIELDS = [
@@ -632,7 +510,7 @@ async function bulkEditProducts() {
     { value: 'salePrice',            label: 'Prix de vente' },
     { value: 'purchasePrice',        label: "Prix d'achat" },
     { value: 'minStock',             label: 'Seuil minimum de stock' },
-    { value: 'expiryDate',           label: 'Date de péremption' },
+    { value: 'expiryDate',           label: 'Péremption de la fiche' },
     { value: 'requiresPrescription', label: 'Ordonnance requise (Rx/OTC)' },
     { value: 'status',               label: 'Statut (actif/inactif)' },
     { value: 'brand',                label: 'Marque / Laboratoire' },
@@ -650,7 +528,9 @@ async function bulkEditProducts() {
   const formOptions = `<option value="">— Choisir —</option>` + allForms.map(f => `<option value="${f}">${f}</option>`).join('');
 
   // Stocker les données pour la pagination
-  window._bulkEditProducts = products.filter(Boolean);
+  window._bulkEditProducts = products.map((p, i) => p && ({
+    ...p, _closestExpiry: StockLedger.nextExpiry(lotLists[i])?.date || ''
+  })).filter(Boolean);
   window._bulkSuppliers = suppliers;
   window._bulkGridPage = 1;
   window._bulkGridPerPage = 10;
@@ -803,7 +683,7 @@ function renderBulkEditInput() {
       </div>`,
     expiryDate: `
       <div class="form-group">
-        <label class="form-label">Date de péremption</label>
+        <label class="form-label">Péremption de la fiche (les dates des lots restent inchangées)</label>
         <input id="bulk-value" type="date" class="form-input">
       </div>`,
     requiresPrescription: `
@@ -863,7 +743,7 @@ async function applyBulkEdit() {
   const ids = window._bulkSelectedIds || [];
   let done = 0;
 
-  const lotCascadeFields = { salePrice: 'salePrice', purchasePrice: 'purchasePrice', expiryDate: 'expiryDate' };
+  const lotCascadeFields = { salePrice: 'salePrice', purchasePrice: 'purchasePrice' };
 
   for (const id of ids) {
     const p = await DB.dbGet('products', id).catch(() => null);
@@ -884,13 +764,14 @@ async function applyBulkEdit() {
   await DB.writeAudit('BULK_EDIT', 'products', null, { ids, field, value, count: done });
   UI.closeModal();
   window._selectedProductIds = new Set();
-  UI.toast(`Champ "${field}" mis à jour sur ${done} produits (et leurs lots).`, 'success');
+  UI.toast('Modification enregistrée sur ' + done + ' produit(s).', 'success');
   Router.navigate('products');
 }
 
 window._updateBulkProductField = function(id, field, value) {
   const p = (window._bulkEditProducts || []).find(x => x.id === id);
   if (!p) return;
+  if (field === 'expiryDate') p._expiryEdited = true;
   if (['purchasePrice', 'salePrice', 'minStock'].includes(field)) {
     p[field] = parseFloat(value) || 0;
   } else if (field === 'supplierId') {
@@ -936,7 +817,11 @@ window.renderBulkGridPage = function(page) {
         <td><input type="number" id="bulk-row-pv-${p.id}" value="${p.salePrice || ''}" class="form-input" style="width:90px;padding:4px 8px;" oninput="window._updateBulkProductField(${p.id}, 'salePrice', this.value)"></td>
         <td>${canMarge ? `<strong id="bulk-row-marge-${p.id}" style="color:var(--primary);">${margin}%</strong>` : '<span class="text-muted">—</span>'}</td>
         <td><input type="number" id="bulk-row-min-${p.id}" value="${p.minStock || _defaultMinStock()}" class="form-input" style="width:70px;padding:4px 8px;" oninput="window._updateBulkProductField(${p.id}, 'minStock', this.value)"></td>
-        <td><input type="date" id="bulk-row-exp-${p.id}" value="${p.expiryDate || ''}" class="form-input" style="width:125px;padding:4px 8px;" oninput="window._updateBulkProductField(${p.id}, 'expiryDate', this.value)"></td>
+        <td>
+          ${p._closestExpiry ? '<small>Lot · ' + UI.formatDate(p._closestExpiry) + '</small><br>' : ''}
+          <label for="bulk-row-exp-${p.id}">Fiche</label>
+          <input type="date" id="bulk-row-exp-${p.id}" value="${StockLedger.expiryDay(p.expiryDate)}" class="form-input" style="width:125px;padding:4px 8px;" oninput="window._updateBulkProductField(${p.id}, 'expiryDate', this.value)">
+        </td>
         <td>
           <select id="bulk-row-cat-${p.id}" class="form-select" style="width:130px;padding:4px 8px;" onchange="window._updateBulkProductField(${p.id}, 'category', this.value)">
             <option value="">— Choisir —</option>
@@ -996,7 +881,7 @@ window.applyBulkEditGrid = async function() {
       purchasePrice: p.purchasePrice,
       salePrice: p.salePrice,
       minStock: p.minStock,
-      expiryDate: p.expiryDate || null,
+      expiryDate: p._expiryEdited ? (p.expiryDate || null) : orig.expiryDate,
       category: p.category,
       form: p.form,
       supplierId: p.supplierId,
@@ -1015,7 +900,6 @@ window.applyBulkEditGrid = async function() {
         ...lot,
         purchasePrice: p.purchasePrice,
         salePrice: p.salePrice,
-        expiryDate: p.expiryDate || null,
         supplier: supName || null,
         updatedAt: Date.now()
       });
@@ -1030,7 +914,8 @@ window.applyBulkEditGrid = async function() {
 };
 
 async function viewProduct(id) {
-  const p = await DB.dbGet('products', id);
+  const [p, lots] = await Promise.all([DB.dbGet('products', id), DB.dbGetAll('lots', 'productId', id)]);
+  const next = StockLedger.nextExpiry(lots);
   if (!p) return;
   const margin = p.salePrice && p.purchasePrice ? ((p.salePrice - p.purchasePrice) / p.salePrice * 100).toFixed(1) : 0;
   const hasNotice = p.dosageInstructions || p.precautions || p.contraindications || p.sideEffects || p.medicalNotice;
@@ -1046,7 +931,7 @@ async function viewProduct(id) {
       <div class="detail-row"><span class="detail-label">Prix Vente</span><span class="text-success font-bold">${UI.formatCurrency(p.salePrice)}</span></div>
       ${Auth.can('products_view_purchase_price') ? `<div class="detail-row"><span class="detail-label">Prix Achat</span><span>${UI.formatCurrency(p.purchasePrice)}</span></div>` : ''}
       ${Auth.can('products_view_margin') ? `<div class="detail-row"><span class="detail-label">Marge</span><span class="font-bold">${margin}%</span></div>` : ''}
-      <div class="detail-row"><span class="detail-label">Date de Péremption</span><span>${p.expiryDate ? (UI.expiryBadge ? UI.expiryBadge(p.expiryDate) : p.expiryDate) : '<span class="text-muted">Non renseignée</span>'}</span></div>
+      <div class="detail-row"><span class="detail-label">${next ? 'Prochaine péremption des lots' : 'Péremption de la fiche'}</span><span>${catalogueExpiryBadge(p, next?.date)}</span></div>
       <div class="detail-row"><span class="detail-label">Seuil minimum</span><span>${p.minStock} unités</span></div>
       ${p.allowUnitSale ? `
       <div class="detail-row" style="grid-column:1/-1; background:var(--primary-light,rgba(46,134,193,0.1)); padding:8px 12px; border-radius:6px; margin-top:8px;">
@@ -1163,8 +1048,7 @@ window._autoCalcSalePrice = async function(mode) {
 };
 
 async function showAddProduct() {
-  const products = await DB.dbGetAll('products');
-  const codeAuto = 'P' + String(products.length + 1).padStart(3, '0');
+  const codeAuto = 'P' + StockLedger.id().toString(36).toUpperCase();
 
   UI.modal('<i data-lucide="plus-circle" class="modal-icon-inline"></i> Nouveau Produit', `
     <form id="product-form" class="form-grid">
@@ -1358,10 +1242,10 @@ async function submitProduct() {
   data.expiryDate = data.expiryDate || null;
   data.status = 'active';
   try {
-    await DB.dbAdd('products', data);
-    await DB.writeAudit('ADD_PRODUCT', 'products', null, data);
+    const productId = await DB.dbAdd('products', data);
+    await DB.writeAudit('ADD_PRODUCT', 'products', productId, data);
     UI.closeModal();
-    UI.toast('Produit ajouté avec succès', 'success');
+    UI.toast('Fiche créée. Utilisez Entrée Stock pour enregistrer les quantités.', 'success');
     Router.navigate('products');
   } catch (err) {
     UI.toast('Erreur : ' + (err.message.includes('unique') ? 'Ce code produit existe déjà' : err.message), 'error');
@@ -1493,6 +1377,10 @@ function _bulkHandlePaste(event) {
 }
 
 async function submitBulkProducts() {
+  return StockLedger.once('quick-products', saveQuickProducts);
+}
+
+async function saveQuickProducts() {
   const rows = Array.from(document.querySelectorAll('#bulk-products-tbody tr'));
   const entries = [];
   const errors = [];
@@ -1508,8 +1396,10 @@ async function submitBulkProducts() {
     if (!name) errors.push(`${rowLabel} : le nom est obligatoire.`);
     const salePrice = parseFloat(get('salePrice'));
     if (!get('salePrice') || isNaN(salePrice) || salePrice <= 0) errors.push(`${rowLabel} : le prix de vente est obligatoire et doit être > 0.`);
-    const quantity = parseInt(get('quantity'), 10);
-    if (get('quantity') === '' || isNaN(quantity) || quantity < 0) errors.push(`${rowLabel} : la quantité est obligatoire.`);
+    const quantity = Number(get('quantity'));
+    if (!/^\d+$/.test(get('quantity')) || !Number.isSafeInteger(quantity) || quantity > 2147483647) {
+      errors.push(rowLabel + ' — quantité entière requise.');
+    }
     const expiryDate = get('expiryDate');
     if (!expiryDate) errors.push(`${rowLabel} : la date de péremption est obligatoire.`);
 
@@ -1529,61 +1419,45 @@ async function submitBulkProducts() {
     return;
   }
 
-  const existingProducts = await DB.dbGetAll('products');
-  let codeCounter = existingProducts.length;
-  const today = new Date().toISOString().split('T')[0];
-  let created = 0;
-
   try {
-    for (const e of entries) {
-      codeCounter++;
-      const productId = await DB.dbAdd('products', {
-        code: 'P' + String(codeCounter).padStart(4, '0'),
-        name: UI.normalizeText(e.name),
-        dci: e.dci ? UI.normalizeText(e.dci) : '',
-        dosage: e.dosage || '',
-        form: e.form ? UI.normalizeText(e.form) : '',
-        category: e.category ? UI.normalizeText(e.category) : 'Non classé',
-        purchasePrice: e.purchasePrice,
-        salePrice: e.salePrice,
-        minStock: _defaultMinStock(),
-        requiresPrescription: false,
-        expiryDate: e.expiryDate,
-        status: 'active',
-      });
-      await DB.dbAdd('stock', { productId, quantity: e.quantity, reservedQuantity: 0, lastUpdated: Date.now() });
-      await DB.dbAdd('lots', {
-        productId, lotNumber: e.lotNumber || '', expiryDate: e.expiryDate,
-        quantity: e.quantity, initialQuantity: e.quantity,
-        receiptDate: today, status: 'active',
-        purchasePrice: e.purchasePrice || undefined, salePrice: e.salePrice,
-      });
-      await DB.dbAdd('movements', {
-        id: await DB._generateSyncSafeId(),
-        productId, type: 'ENTRY', subType: 'INITIAL_STOCK', quantity: e.quantity,
-        date: today, userId: DB.AppState.currentUser?.id,
-        note: 'Saisie rapide — stock initial',
-      });
-      created++;
-    }
-    await DB.writeAudit('BULK_ADD_PRODUCTS', 'products', null, { count: created });
+    const existing = await DB.dbGetAll('products');
+    const identity = p => [p.name, p.dosage, p.form].map(StockLedger.key).join('|');
+    const known = new Set(existing.map(identity));
+    const prepared = entries.map(e => {
+      if (known.has(identity(e))) throw new Error(e.name + ' existe déjà. Utilisez Entrée Stock pour ajouter un lot.');
+      known.add(identity(e));
+      const id = StockLedger.id();
+      return { ...e, id, code: 'P' + id.toString(36).toUpperCase() };
+    });
+    await StockLedger.commit(prepared.map(e => e.id), ctx => {
+      for (const e of prepared) {
+        const { id, code, quantity, lotNumber, ...fields } = e;
+        ctx.add('products', { ...fields, id, code, name: UI.normalizeText(e.name),
+          category: e.category || 'Non classé', minStock: _defaultMinStock(),
+          requiresPrescription: false, status: 'active' });
+        ctx.receive(id, quantity, { lotNumber, expiryDate: e.expiryDate,
+          purchasePrice: e.purchasePrice, salePrice: e.salePrice },
+          { subType: 'INITIAL_STOCK', note: 'Saisie rapide — stock initial' });
+      }
+    });
+    await DB.writeAudit('BULK_ADD_PRODUCTS', 'products', null, { count: prepared.length });
     UI.closeModal();
-    UI.toast(`${created} produit(s) créé(s) avec leur stock initial`, 'success');
+    UI.toast(prepared.length + ' produit(s) créé(s) avec leur stock initial', 'success');
     Router.navigate('products');
   } catch (err) {
-    UI.toast(`Erreur après ${created} produit(s) créé(s) : ${err.message}`, 'error', 8000);
-    if (created > 0) Router.navigate('products');
+    UI.toast('Saisie rapide interrompue — ' + err.message, 'error', 8000);
   }
 }
 window.showBulkProductEntry = showBulkProductEntry;
 window.submitBulkProducts = submitBulkProducts;
 
 async function editProductForm(id) {
-  const p = await DB.dbGet('products', id);
+  const [p, lots] = await Promise.all([DB.dbGet('products', id), DB.dbGetAll('lots', 'productId', id)]);
+  const next = StockLedger.nextExpiry(lots);
   if (!p) { UI.toast('Produit introuvable', 'error'); return; }
   const isPara = _PARA_CATEGORIES.indexOf(p.category) !== -1;
   UI.modal('<i data-lucide="edit-3" class="modal-icon-inline"></i> Modifier le Produit', `
-    <form id="edit-product-form" class="form-grid">
+    <form id="edit-product-form" class="form-grid" data-version="${StockLedger.version(p)}">
       <input type="hidden" name="id" value="${p.id}">
       <div class="form-row">
         <div class="form-group">
@@ -1692,10 +1566,9 @@ async function editProductForm(id) {
           </div>
         </div>
       </div>
-      <div class="form-row med-only-section" style="display:${isPara ? 'none' : ''}">
+      <div class="form-row">
         <div class="form-group">
-          <label>Date de Péremption</label>
-          <input type="date" name="expiryDate" class="form-control" value="${p.expiryDate || ''}">
+          ${catalogueExpiryFields(p, next)}
         </div>
         <div class="form-group">
           <label>Statut produit</label>
@@ -1760,6 +1633,14 @@ async function updateProduct(id) {
   const data = Object.fromEntries(new FormData(form));
   const original = await DB.dbGet('products', id);
   if (!original) return;
+  if (Number(form.dataset.version) !== StockLedger.version(original)) {
+    UI.toast('Cette fiche a changé. Rouvrez-la avant de modifier le produit.', 'warning');
+    return;
+  }
+  // Le champ du lot est informatif. Ne pas le recopier sur la fiche à la sauvegarde.
+  const expiryField = form.querySelector('#edit-catalogue-expiry');
+  data.expiryDate = expiryField.value === expiryField.defaultValue ? original.expiryDate : expiryField.value;
+  delete data.catalogueExpiryDate;
 
   // ── Contrôle de permission : modification du prix ──
   const newSalePrice = parseFloat(data.salePrice);
@@ -1803,39 +1684,6 @@ async function updateProduct(id) {
   try {
     await DB.dbPut('products', updated);
     await DB.writeAudit('EDIT_PRODUCT', 'products', id, { name: updated.name, changes: data });
-
-    // ══ PROPAGATION EN CASCADE VERS LES LOTS ACTIFS ══════════════════
-    // Date de péremption modifiée ?
-    //
-    // Fiabilisation (signalé par l'utilisateur) : le prix de vente/d'achat
-    // n'est PLUS propagé ici vers les lots déjà actifs. Avant, modifier le
-    // prix d'un produit dans la fiche catalogue écrasait rétroactivement le
-    // purchasePrice/salePrice de TOUS ses lots déjà en stock — y compris des
-    // lots achetés à un prix différent, perdant leur coût réel d'acquisition
-    // et faussant la Valeur Stock (Achat) de cette même page (qui multiplie
-    // quantité × prix produit courant). Un lot garde désormais le coût
-    // RÉELLEMENT payé à sa réception ; seul le prix PAR DÉFAUT du produit
-    // (catalogue, prochaine vente) change ici.
-    const expiryChanged = updated.expiryDate !== original.expiryDate;
-
-    if (expiryChanged && updated.expiryDate) {
-      try {
-        const allLots = await DB.dbGetAll('lots');
-        const productLots = allLots.filter(l => l.productId === id && l.status === 'active');
-        let lotsUpdated = 0;
-        for (const lot of productLots) {
-          await DB.dbPut('lots', { ...lot, expiryDate: updated.expiryDate, updatedAt: Date.now() });
-          lotsUpdated++;
-        }
-        if (lotsUpdated > 0) {
-          console.log(`[Products] Cascade: ${lotsUpdated} lot(s) synchronisés pour "${updated.name}"`);
-        }
-      } catch (cascadeErr) {
-        console.warn('[Products] Erreur cascade lots:', cascadeErr);
-      }
-    }
-    // ═════════════════════════════════════════════════════════════════
-
     UI.closeModal();
     UI.toast('Produit modifié avec succès', 'success');
     Router.navigate('products');
@@ -1896,9 +1744,8 @@ async function exportProductsPDF() {
   }
   
   const products = window._productsData || [];
-  const stockData = await DB.dbGetAll('stock');
-  const stockMap = {};
-  stockData.forEach(s => { stockMap[s.productId] = s.quantity || 0; });
+  const [stockData, allLots] = await Promise.all([DB.dbGetAll('stock'), DB.dbGetAll('lots')]);
+  const describe = StockLedger.stockIndex(stockData, allLots);
   
   let valAchat = 0;
   let valVente = 0;
@@ -1913,7 +1760,9 @@ async function exportProductsPDF() {
   nextMonth.setMonth(nextMonth.getMonth() + 3); // Proche = 3 mois
   
   const data = products.map(p => {
-    const qty = stockMap[p.id] || 0;
+    const info = describe(p);
+    const qty = info.currentStock ?? 0;
+    const expiry = info.nextLotExpiry || StockLedger.expiryDay(p.expiryDate);
     const pa = parseFloat(p.purchasePrice || p.prixAchat || 0);
     const pv = parseFloat(p.salePrice || p.price || p.prixVente || 0);
     
@@ -1921,11 +1770,11 @@ async function exportProductsPDF() {
     valAchat += pa * qty;
     valVente += pv * qty;
     
-    if (qty <= 0) rupture++;
-    else if (qty <= (p.minStock || _defaultMinStock())) faible++;
+    if (p.status !== 'inactive' && info.confirmedZero) rupture++;
+    else if (qty > 0 && qty <= (p.minStock || _defaultMinStock())) faible++;
     
-    if (p.expiryDate) {
-      const expD = new Date(p.expiryDate);
+    if (expiry && qty > 0) {
+      const expD = new Date(expiry);
       if (expD < today) expires++;
       else if (expD < nextMonth) proches++;
     }
@@ -1935,8 +1784,8 @@ async function exportProductsPDF() {
       p.name || '',
       p.category || '',
       UI.formatCurrency(pv),
-      qty.toString(),
-      p.expiryDate ? new Date(p.expiryDate).toLocaleDateString('fr-FR') : '—'
+      info.stockMismatch ? 'À vérifier' : info.uninitialized ? 'Sans stock initial' : qty.toString(),
+      expiry ? UI.formatDate(expiry) : '—'
     ];
   });
   
@@ -1947,7 +1796,7 @@ async function exportProductsPDF() {
     { label: "Quantité totale en stock (tous produits)", value: totalQty.toString() },
     { label: "Valeur totale du stock (Prix Vente)", value: UI.formatCurrency(valVente) },
     { label: "Valeur totale du stock (Prix Achat)", value: UI.formatCurrency(valAchat) },
-    { label: "Produits en rupture de stock", value: rupture.toString() },
+    { label: "Produits en rupture confirmée", value: rupture.toString() },
     { label: "Produits en stock faible", value: faible.toString() },
     { label: "Produits expirés", value: expires.toString() },
     { label: "Produits proches de l'expiration (< 3 mois)", value: proches.toString() }
@@ -1974,7 +1823,7 @@ window._buildCategoryInput = _buildCategoryInput;
 function showImportModal() {
   UI.modal('<i data-lucide="upload" class="modal-icon-inline"></i> Importation de Produits (CSV)', `
     <div class="import-container">
-      <p class="mb-1 text-sm">Importez votre catalogue existant depuis un fichier CSV (Excel). Les colonnes attendues sont : <strong>Code, Nom, DCI, Marque, Categorie, Forme, Prix Vente, Prix Achat, Rx</strong>.</p>
+      <p class="mb-1 text-sm">Importez votre catalogue existant depuis un fichier CSV (Excel). Les colonnes attendues sont : <strong>Code, Nom, DCI, Marque, Categorie, Forme, Prix Vente, Prix Achat, Rx, Quantité</strong>. La quantité initialise uniquement les nouvelles fiches. Pour réapprovisionner un produit existant, utilisez Importer Stock.</p>
       
       <div id="import-drop-zone" class="import-drop-zone">
         <i data-lucide="file-up"></i>
@@ -2091,7 +1940,7 @@ async function processImportCSV(content) {
   map.form = columns.findIndex(c => c.includes('form'));
   map.purchasePrice = columns.findIndex(c => c.includes('achat') || c.includes('purchase'));
   map.rx = columns.findIndex(c => c.includes('rx') || c.includes('ord'));
-  map.quantity = columns.findIndex(c => c.includes('quantite') || c.includes('quantity') || c.includes('qte') || c.includes('qty') || c.includes('stock'));
+  map.quantity = columns.findIndex(c => ['quantite', 'quantité', 'quantity', 'qte', 'qté', 'qty', 'stock'].includes(c));
 
   let imported = 0;
   let errors = 0;
@@ -2100,8 +1949,9 @@ async function processImportCSV(content) {
   // Phase 1 : Charger tous les produits existants pour mapper les doublons
   if (status) status.textContent = 'Chargement de la base existante...';
   const allExisting = await DB.dbGetAll('products');
-  const codeMap = new Map();
-  allExisting.forEach(p => { if (p.code) codeMap.set(p.code.toLowerCase(), p); });
+  const codeMap = new Map(allExisting.filter(p => p.code).map(p => [StockLedger.key(p.code), p]));
+  const seen = new Set();
+  let skippedQuantities = 0;
 
   // Phase 2 : Parser TOUTES les lignes en mémoire (rapide, JS pur)
   if (status) status.textContent = 'Analyse du fichier...';
@@ -2109,14 +1959,19 @@ async function processImportCSV(content) {
 
   for (let i = 1; i < lines.length; i++) {
     try {
-      const row = lines[i].split(sep).map(v => v.replace(/"/g, '').trim());
-      if (row.length < 3) continue; // Ligne trop courte
+      const row = StockLedger.csvRow(lines[i], sep);
+      if (row.length !== columns.length) throw new Error('Nombre de colonnes incorrect');
 
       const code = row[map.code] || '';
       const name = row[map.name] || '';
       if (!code || !name) { errors++; continue; }
 
-      const existing = codeMap.get(code.toLowerCase());
+      const token = StockLedger.key(code);
+      if (seen.has(token)) throw new Error('Code dupliqué');
+      const existing = codeMap.get(token);
+      const rawQty = map.quantity === -1 ? '' : row[map.quantity];
+      const initial = rawQty === '' ? null : StockLedger.quantity(rawQty, true);
+      if (existing && initial !== null) skippedQuantities++;
       const product = {
         ...(existing || {}),
         code,
@@ -2131,138 +1986,53 @@ async function processImportCSV(content) {
         minStock: existing?.minStock || _defaultMinStock(),
         status: 'active',
         unit: existing?.unit || 'boîte',
-        _createdAt: existing?._createdAt || Date.now(),
-        _importQty: map.quantity !== -1 ? Math.max(0, parseInt((row[map.quantity] || '0').replace(/[^\d]/g, '')) || 0) : 0
-      };
-
-      parsedProducts.push(product);
-      // Empêcher les doublons dans le fichier lui-même
-      codeMap.set(code.toLowerCase(), product);
+          id: existing?.id ?? StockLedger.id()
+        };
+        parsedProducts.push({ product, existing, initial });
+        seen.add(token);
     } catch (err) {
       errors++;
     }
   }
 
-  // Phase 3 : Écriture IndexedDB par lots via dbBulkPut (1 transaction par lot)
-  const BULK_SIZE = 1000;
-  const totalParsed = parsedProducts.length;
-
-  for (let i = 0; i < totalParsed; i += BULK_SIZE) {
-    const chunk = parsedProducts.slice(i, i + BULK_SIZE);
-    try {
-      const res = await DB.dbBulkPut('products', chunk);
-      // dbBulkPut isole désormais les échecs par enregistrement (Lot 2
-      // hardening) : compter précisément succès/rejets réels plutôt que de
-      // supposer que tout le lot a réussi dès lors qu'aucune exception globale
-      // n'a été levée — sinon des lignes silencieusement rejetées (ex: code
-      // dupliqué) seraient comptées à tort comme importées.
-      imported += res.count;
-      if (res.rejected.length > 0) {
-        errors += res.rejected.length;
-        console.warn(`[Import] ${res.rejected.length} ligne(s) rejetée(s) dans ce lot :`, res.rejected.map(r => r.error));
-      }
-    } catch (err) {
-      console.error('[Import] Erreur bulk lot:', err);
-      errors += chunk.length;
-    }
-
-    // Mise à jour barre de progression + pause longue pour laisser le navigateur respirer
-    const done = Math.min(i + BULK_SIZE, totalParsed);
-    const pct = Math.round((done / totalParsed) * 100);
-    if (fill) fill.style.width = pct + '%';
-    if (status) status.textContent = `Écriture : ${done.toLocaleString()} / ${totalParsed.toLocaleString()}...`;
-    // Pause de 50ms = laisse le navigateur rendre l'UI sans aucun blocage visible
-    await new Promise(r => setTimeout(r, 50));
+  // Chaque bloc associe ses fiches, stocks initiaux, lots et mouvements.
+  if (errors) {
+    showImportError(errors + ' ligne(s) invalides ou codes dupliqués. Import annulé avant écriture.');
+    return;
   }
-
-  // Phase 4 : Résultats
-  if (fill) fill.style.width = '100%';
-  if (status) status.textContent = 'Importation terminée.';
+  if (skippedQuantities && !await UI.confirm(skippedQuantities + ' fiche(s) existante(s) ont une quantité dans le fichier. Le stock existant restera inchangé. Continuer ?')) return;
+  const chunkSize = 250;
+  let initialized = 0;
+  for (let i = 0; i < parsedProducts.length; i += chunkSize) {
+    const chunk = parsedProducts.slice(i, i + chunkSize);
+    try {
+      await StockLedger.commit(chunk.map(r => r.product.id), ctx => {
+        for (const { product, existing, initial } of chunk) {
+          if (existing) ctx.put('products', product);
+          else {
+            ctx.add('products', product);
+            if (initial !== null) ctx.receive(product.id, initial, {
+              lotNumber: 'IMPORT-' + product.id, expiryDate: null
+            }, { subType: 'INITIAL_STOCK', note: 'Import catalogue' });
+          }
+        }
+      });
+    } catch (error) {
+      showImportError(imported + ' fiches enregistrées. Import interrompu à la ligne ' + (i + 2) + ' — ' + error.message);
+      return;
+    }
+    imported += chunk.length;
+    initialized += chunk.filter(r => !r.existing && r.initial !== null).length;
+    if (fill) fill.style.width = Math.round(100 * imported / parsedProducts.length) + '%';
+    if (status) status.textContent = imported + ' / ' + parsedProducts.length + ' fiches';
+    await new Promise(r => setTimeout(r, 0));
+  }
   if (results) {
     results.style.display = 'block';
-    results.className = `import-results ${imported > 0 ? 'success' : 'error'}`;
-    results.innerHTML = `<strong>Résultat :</strong> ${imported} produits importés avec succès. ${errors > 0 ? `<br><small>${errors} lignes ignorées ou en erreur.</small>` : ''}`;
+    results.className = 'import-results success';
+    results.textContent = imported + ' fiches, ' + initialized + ' stocks initialisés. Quantités existantes conservées.';
   }
-
-  await DB.writeAudit('BULK_IMPORT', 'products', null, { imported, errors });
-
-  // Phase 5 : Créer le stock pour les produits avec quantité
-  if (map.quantity !== -1) {
-    var stockCreated = 0;
-    try {
-      if (status) status.textContent = 'Mise à jour du stock...';
-      var allStock = await DB.dbGetAll('stock');
-      var stockMap = {};
-      allStock.forEach(function(s) { stockMap[s.productId] = s; });
-
-      // Correctif (signalé par des clients — "certains médicaments affichent
-      // toujours 0 au Point de Vente") : cette phase ÉCRASAIT stock.quantity
-      // (le TOTAL agrégé) sans jamais toucher aux lots. Pour un produit à
-      // lots, le POS plafonne la vente sur le total des lots RAYON actifs
-      // (addToCart/checkStockCart, voir v9.9.6) — PAS sur ce total agrégé.
-      // Un ré-import CSV pouvait donc remonter le total affiché sans jamais
-      // rendre le produit réellement vendable : aucun lot rayon ne reflétait
-      // la nouvelle quantité. Même logique de synchronisation que
-      // submitAdjustStock (stock.js) et confirmValidation (inventory.js).
-      var allLots = await DB.dbGetAll('lots');
-      var dateStr = new Date().toISOString().split('T')[0];
-
-      for (var qi = 0; qi < parsedProducts.length; qi++) {
-        var prod = parsedProducts[qi];
-        var qty = prod._importQty || 0;
-        if (qty <= 0 || !prod.id) continue;
-        try {
-          var existingStock = stockMap[prod.id];
-          var oldQty = existingStock ? (existingStock.quantity || 0) : 0;
-          var diff = qty - oldQty;
-
-          if (existingStock) {
-            await DB.dbPut('stock', Object.assign({}, existingStock, { quantity: qty }));
-          } else {
-            await DB.dbAdd('stock', { productId: prod.id, quantity: qty, reservedQuantity: 0 });
-          }
-          stockCreated++;
-
-          if (diff > 0) {
-            var rayonLot = allLots.find(function(l) { return l.productId === prod.id && l.status === 'active' && (!l.location || l.location === 'rayon'); });
-            if (rayonLot) {
-              rayonLot.quantity = (rayonLot.quantity || 0) + diff;
-              await DB.dbPut('lots', rayonLot);
-            } else {
-              var newLotId = await DB.dbAdd('lots', {
-                productId: prod.id,
-                lotNumber: 'IMPORT-' + dateStr + '-' + prod.id,
-                expiryDate: prod.expiryDate || null,
-                quantity: diff,
-                initialQuantity: diff,
-                location: 'rayon',
-                status: 'active',
-              });
-              allLots.push({ id: newLotId, productId: prod.id, quantity: diff, status: 'active', location: 'rayon' });
-            }
-          } else if (diff < 0) {
-            var rem = Math.abs(diff);
-            var prodLots = allLots
-              .filter(function(l) { return l.productId === prod.id && l.status === 'active'; })
-              .sort(function(a, b) { return (a.location === 'reserve' ? 1 : 0) - (b.location === 'reserve' ? 1 : 0); });
-            for (var li = 0; li < prodLots.length; li++) {
-              if (rem <= 0) break;
-              var lot = prodLots[li];
-              var take = Math.min(rem, lot.quantity || 0);
-              if (take <= 0) continue;
-              lot.quantity = (lot.quantity || 0) - take;
-              rem -= take;
-              await DB.dbPut('lots', lot);
-            }
-          }
-        } catch (se) { console.warn('[Import] Stock error:', prod.code, se); }
-      }
-      if (stockCreated > 0 && results) {
-        results.innerHTML += '<br><small>📦 ' + stockCreated + ' entrée(s) de stock créées/mises à jour (lots synchronisés).</small>';
-      }
-    } catch (stockErr) { console.warn('[Import] Stock phase error:', stockErr); }
-  }
-
+  await DB.writeAudit('BULK_IMPORT', 'products', null, { imported, initialized, skippedQuantities });
   setTimeout(() => renderProducts(document.getElementById('app-content')), 1500);
 }
 

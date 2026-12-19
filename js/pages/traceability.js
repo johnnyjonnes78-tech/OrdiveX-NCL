@@ -37,7 +37,7 @@ async function renderTraceability(container) {
   // pour détecter plus bas le stock agrégé qui n'a AUCUN lot derrière lui.
   const lotQtyByProduct = {};
   lots.forEach(l => {
-    if (l.status !== 'active' && l.status !== 'blocked') return;
+    if (!StockLedger.physical(l)) return;
     lotQtyByProduct[l.productId] = (lotQtyByProduct[l.productId] || 0) + (l.quantity || 0);
   });
 
@@ -891,42 +891,50 @@ async function confirmDestroyLot(lotId) {
   const qty = parseInt(data.quantity);
   const lot = await DB.dbGet('lots', lotId);
 
-  await DB.dbPut('lots', {
-    ...lot,
-    quantity: lot.quantity - qty,
-    status: lot.quantity - qty <= 0 ? 'destroyed' : lot.status,
-    destroyedQty: (lot.destroyedQty || 0) + qty,
-    destructionDate: new Date().toISOString().split('T')[0],
-    destructionReason: data.reason,
-    destructionMethod: data.method,
-    destructionWitnesses: data.witnesses,
-    destructionBy: DB.AppState.currentUser?.name,
-  });
-
-  // Movement
-  await DB.dbAdd('movements', {
-    id: await DB._generateSyncSafeId(),
-    productId: lot.productId,
-    type: 'EXIT',
-    subType: 'DESTRUCTION',
-    quantity: -qty,
-    lotNumber: lot.lotNumber,
-    date: new Date().toISOString(),
-    userId: DB.AppState.currentUser?.id,
-    note: `Destruction: ${data.reason} `,
-  });
-
-  // Update stock
-  const stockAll = await DB.dbGetAll('stock');
-  const stockEntry = stockAll.find(s => s.productId === lot.productId);
-  if (stockEntry) {
-    await DB.dbPut('stock', { ...stockEntry, quantity: Math.max(0, stockEntry.quantity - qty) });
-  }
-
+  try {
+    await destroyStockGroups([{ productId: lot.productId, lotIds: [lot.id],
+      totalQuantity: qty, expiryDate: lot.expiryDate, partial: true }], data);
+  } catch (error) { UI.toast(error.message, 'error'); return; }
   await DB.writeAudit('LOT_DESTRUCTION', 'lots', lotId, { qty, reason: data.reason, lotNumber: lot.lotNumber });
   UI.closeModal();
   UI.toast(`Destruction de ${qty} unité(s) enregistrée — PV généré`, 'success');
   Router.navigate('traceability');
+}
+
+async function destroyStockGroups(groups, details = {}) {
+  if (!Auth.can('traceability_destroy_lot') && DB.AppState.currentUser?.role !== 'admin') throw new Error('Action non autorisée.');
+  return StockLedger.commit(groups.map(g => g.productId), ctx => {
+    let count = 0;
+    for (const g of groups) {
+      const pid = g.productId;
+      const all = ctx.lots(pid);
+      const qty = StockLedger.quantity(g.totalQuantity);
+      let candidates;
+      if (g.isOrphan) {
+        candidates = [ctx.regularizeOrphan(pid, qty, { expiryDate: g.expiryDate })];
+      } else {
+        candidates = all.filter(l => g.lotIds.includes(l.id) && StockLedger.physical(l) &&
+          l.expiryDate === g.expiryDate && l.quantity > 0);
+        if (!g.partial && candidates.reduce((sum, l) => sum + l.quantity, 0) !== qty) throw StockLedger.conflict();
+      }
+      if (!candidates.length || ctx.balance(pid) < qty) throw StockLedger.conflict();
+      for (const lot of candidates) {
+        const n = g.partial ? qty : lot.quantity;
+        if (lot.quantity < n) throw StockLedger.conflict();
+        ctx.saveLot(lot, { quantity: lot.quantity - n, status: lot.quantity === n ? 'destroyed' : lot.status,
+          destroyedQty: (lot.destroyedQty || 0) + n, destructionDate: StockLedger.today(),
+          destructionReason: details.reason || 'Péremption', destructionMethod: details.method,
+          destructionWitnesses: details.witnesses, destructionBy: DB.AppState.currentUser?.name });
+        ctx.movement(pid, -n, { subType: 'DESTRUCTION', lotNumber: lot.lotNumber,
+          reference: 'LOT-' + lot.id, note: details.reason || 'Péremption' });
+        ctx.add('auditLog', { action: 'LOT_DESTRUCTION', entity: 'lots', entityId: lot.id,
+          timestamp: Date.now(), userId: DB.AppState.currentUser?.id, username: DB.AppState.currentUser?.username,
+          details: { productId: pid, quantity: n, reason: details.reason || 'Péremption' } });
+        count++;
+      }
+    }
+    return count;
+  }, { stores: ['auditLog'] });
 }
 
 async function blockExpiredLots() {
@@ -940,28 +948,9 @@ async function blockExpiredLots() {
   const ok = await UI.confirm(`Détruire tous les médicaments expirés ?\n\nCela va détruire définitivement le stock de ${expired.length} produits périmés.\nPerte financière totale enregistrée : ${UI.formatCurrency(totalLoss)}`);
   if (!ok) return;
   
-  let count = 0;
-  for (const g of expired) {
-    // Fiabilisation (signalé par l'utilisateur) : un groupe "sans lot" (stock
-    // agrégé périmé sans aucun lot pour le couvrir) n'a pas de lotIds à
-    // parcourir — sans ce cas, il restait silencieusement non détruit malgré
-    // le message annonçant "tous les médicaments expirés".
-    if (g.isOrphan) {
-      await _regularizeAndDestroyOrphanStock(g);
-      count++;
-      continue;
-    }
-    for (const lid of g.lotIds) {
-      const lot = await DB.dbGet('lots', lid);
-      if (lot && lot.status === 'active') {
-        await DB.writeAudit('LOT_DESTRUCTION', 'lots', lid, { productName: g.productName, lotNumber: lot.lotNumber, quantity: lot.quantity, mode: 'bulk' });
-        lot.quantity = 0;
-        lot.status = 'destroyed';
-        await DB.dbPut('lots', lot);
-        count++;
-      }
-    }
-  }
+  let count;
+  try { count = await destroyStockGroups(expired.filter(g => g.totalQuantity > 0)); }
+  catch (err) { UI.toast(err.message, 'error'); return; }
   if (window._softRefreshStock) await window._softRefreshStock();
   UI.toast(`${count} lot(s) détruit(s) avec succès`, 'success');
   Router.navigate('traceability');
@@ -1382,15 +1371,8 @@ window.initDestroyGroup = async function(groupId) {
   const ok = await UI.confirm(`Confirmer la destruction du stock de ${g.productName} ?\n\nQuantité : ${g.totalQuantity}\nPerte enregistrée : ${UI.formatCurrency(g.loss)}`);
   if (!ok) return;
   
-  for (const lid of g.lotIds) {
-    const lot = await DB.dbGet('lots', lid);
-    if(lot) {
-      await DB.writeAudit('LOT_DESTRUCTION', 'lots', lid, { productName: g.productName, lotNumber: lot.lotNumber, quantity: lot.quantity });
-      lot.quantity = 0;
-      lot.status = 'destroyed';
-      await DB.dbPut('lots', lot);
-    }
-  }
+  try { await destroyStockGroups([g]); }
+  catch (err) { UI.toast(err.message, 'error'); return; }
   if (window._softRefreshStock) await window._softRefreshStock();
   Router.navigate('traceability');
   UI.toast('Destruction du groupe enregistrée', 'success');
@@ -1400,53 +1382,6 @@ window.promoteGroup = function(groupId) {
   UI.toast('Fonctionnalité de promotion groupée à venir.', 'info');
 };
 
-// Fiabilisation (signalé par l'utilisateur) : détruit un groupe "sans lot"
-// (stock agrégé périmé sans aucun lot pour le couvrir — voir renderTraceability
-// ci-dessus). Matérialise d'abord un lot réel pour cette quantité afin que la
-// destruction passe par le MÊME mécanisme tracé (mouvement, audit, PV) que
-// n'importe quel autre lot, puis le détruit immédiatement.
-async function _regularizeAndDestroyOrphanStock(g) {
-  const lotId = await DB.dbAdd('lots', {
-    productId: g.productId,
-    lotNumber: '',
-    expiryDate: g.expiryDate,
-    quantity: g.totalQuantity,
-    initialQuantity: g.totalQuantity,
-    status: 'active',
-    receiptDate: null,
-    note: 'Régularisation — stock sans lot détecté en traçabilité',
-  });
-  await DB.writeAudit('ORPHAN_STOCK_REGULARIZED', 'lots', lotId, { productId: g.productId, productName: g.productName, quantity: g.totalQuantity });
-
-  const lot = await DB.dbGet('lots', lotId);
-  await DB.writeAudit('LOT_DESTRUCTION', 'lots', lotId, { productName: g.productName, lotNumber: lot.lotNumber, quantity: lot.quantity });
-  await DB.dbPut('lots', {
-    ...lot,
-    quantity: 0,
-    status: 'destroyed',
-    destroyedQty: g.totalQuantity,
-    destructionDate: new Date().toISOString().split('T')[0],
-    destructionReason: 'Péremption (stock sans lot régularisé)',
-    destructionBy: DB.AppState.currentUser?.name,
-  });
-
-  await DB.dbAdd('movements', {
-    id: await DB._generateSyncSafeId(),
-    productId: g.productId,
-    type: 'EXIT',
-    subType: 'DESTRUCTION',
-    quantity: -g.totalQuantity,
-    date: new Date().toISOString(),
-    userId: DB.AppState.currentUser?.id,
-    note: 'Destruction stock sans lot (régularisé)',
-  });
-
-  const stockAll = await DB.dbGetAll('stock');
-  const stockEntry = stockAll.find(s => s.productId === g.productId);
-  if (stockEntry) {
-    await DB.dbPut('stock', { ...stockEntry, quantity: Math.max(0, (stockEntry.quantity || 0) - g.totalQuantity) });
-  }
-}
 
 window.destroyOrphanGroup = async function(groupId) {
   if (window.Auth && !Auth.can('traceability_destroy_lot') && DB.AppState.currentUser?.role !== 'admin') {
@@ -1458,7 +1393,8 @@ window.destroyOrphanGroup = async function(groupId) {
   const ok = await UI.confirm(`Confirmer la destruction de ce stock sans lot (${g.productName}) ?\n\nQuantité : ${g.totalQuantity}\nPerte enregistrée : ${UI.formatCurrency(g.loss)}\n\nCe stock n'était rattaché à aucun lot — une fiche de régularisation sera créée puis détruite pour garder une trace réglementaire.`);
   if (!ok) return;
 
-  await _regularizeAndDestroyOrphanStock(g);
+  try { await destroyStockGroups([g]); }
+  catch (err) { UI.toast(err.message, 'error'); return; }
 
   if (window._softRefreshStock) await window._softRefreshStock();
   Router.navigate('traceability');

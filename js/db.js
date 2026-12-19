@@ -462,7 +462,7 @@ setInterval(async () => {
 const _pageStoreMap = {
   dashboard: ['sales', 'saleItems', 'stock', 'products', 'alerts', 'movements', 'returns'],
   pos: ['products', 'stock', 'lots'],  // Soft refresh POS (sans toucher le panier)
-  products: ['products'],
+  products: ['products', 'stock', 'lots'],
   stock: ['stock', 'products', 'lots'],
   sales: ['sales', 'saleItems'],
   patients: ['patients'],
@@ -524,7 +524,10 @@ function _silentRefreshPage(page, storeNames) {
     
     // Si c'est la page stock, on ne rafraîchit que les données et le tableau pour éviter de perdre le focus/scroll
     if (page === 'stock' && typeof window._softRefreshStock === 'function') {
-      window._softRefreshStock();
+      window._softRefreshStock().catch(error => {
+        console.error('[Stock] Actualisation impossible', error);
+        UI.toast('Lecture du stock indisponible. Quantités non actualisées.', 'warning', 7000);
+      });
       return;
     }
     
@@ -567,7 +570,27 @@ async function _softRefreshPOS() {
 }
 
 let _lastSessionCheck = 0;
+let _clientOpening = null;
+let _lastTerminalWarning = 0;
 async function getSupabaseClient() {
+  // Au retour du réseau, le pull et l'envoi partagent la même session.
+  if (!_clientOpening) {
+    _clientOpening = _openSupabaseClient().finally(() => { _clientOpening = null; });
+  }
+  return _clientOpening;
+}
+
+async function _ensureSupabaseSession(client) {
+  const {data, error} = await client.auth.getSession();
+  if (error) throw error;
+  if (!data?.session) {
+    const result = await client.auth.signInAnonymously();
+    if (result.error || !result.data?.session) throw result.error || new Error('Session indisponible.');
+  }
+  _lastSessionCheck = Date.now();
+}
+
+async function _openSupabaseClient() {
   // Guard strict : si hors-ligne, retourner l'instance existante sans détruire ni recréer
   // (détruire = forcer une recréation = Multiple GoTrueClient warnings)
   if (!navigator.onLine || AppState._confirmedOffline) {
@@ -579,16 +602,9 @@ async function getSupabaseClient() {
   }
 
   if (_supabaseInstance) {
-    // Vérifier la session auth max 1x toutes les 5 min (throttle)
-    const now = Date.now();
-    if (!_lastSessionCheck || (now - _lastSessionCheck > 300000)) {
-      _lastSessionCheck = now;
-      try {
-        const { data: { session } } = await _supabaseInstance.auth.getSession();
-        if (!session && _supabaseInstance.auth.signInAnonymously) {
-          await _supabaseInstance.auth.signInAnonymously();
-        }
-      } catch (e) { /* silencieux */ }
+    if (!_lastSessionCheck || Date.now() - _lastSessionCheck > 300000) {
+      try { await _ensureSupabaseSession(_supabaseInstance); }
+      catch (_) { _lastSessionCheck = 0; return null; }
     }
     return _supabaseInstance;
   }
@@ -612,14 +628,8 @@ async function getSupabaseClient() {
           timeout: 20000,
         }
       });
-
-      // Auto-Login Anonyme pour satisfaire RLS
-      try {
-        const { data: { session } } = await _supabaseInstance.auth.getSession();
-        if (!session && _supabaseInstance.auth.signInAnonymously) {
-          await _supabaseInstance.auth.signInAnonymously();
-        }
-      } catch (e) { /* silencieux */ }
+      try { await _ensureSupabaseSession(_supabaseInstance); }
+      catch (_) { _lastSessionCheck = 0; return null; }
 
       // Lancer le broadcast APRÈS 3s — uniquement si connexion active
       setTimeout(() => {
@@ -630,6 +640,35 @@ async function getSupabaseClient() {
     }
   } catch (e) { /* silencieux */ }
   return null;
+}
+
+async function terminalStatus(client) {
+  const sb = client || await getSupabaseClient();
+  if (!sb) throw new Error('Service inaccessible. Vérifiez la connexion et la configuration de cette pharmacie.');
+  const { data, error } = await _withTimeout(sb.rpc('ordivex_terminal_status', {}), 5000);
+  if (error?.code === 'PGRST202') {
+    // Projet antérieur au registre des postes. Le serveur reste responsable de ses droits.
+    const session = await sb.auth.getSession();
+    const uid = session.data?.session?.user?.id;
+    if (uid) return { uid, available:false };
+  }
+  if (error || !data?.uid || typeof data.allowed !== 'boolean' || typeof data.enforced !== 'boolean') {
+    _lastSessionCheck = 0;
+    throw new Error('Vérification du poste indisponible. Synchronisation suspendue, données locales conservées.');
+  }
+  return { uid:data.uid, allowed:data.allowed, enforced:data.enforced, available:true };
+}
+
+async function _checkSyncAccess(sb) {
+  const status = await terminalStatus(sb);
+  if (status.enforced && !status.allowed) {
+    const message = 'Poste non autorisé. Synchronisation suspendue. Vérifiez le poste depuis l’écran de connexion.';
+    if (Date.now() - _lastTerminalWarning > 60000) {
+      _lastTerminalWarning = Date.now();
+      window.UI?.toast?.(message, 'error', 10000);
+    }
+    throw new Error(message);
+  }
 }
 
 function _setupRealtime(sbClient) {
@@ -646,7 +685,7 @@ function _setupRealtime(sbClient) {
     'users', 'settings', 'products', 'lots', 'stock', 'movements',
     'suppliers', 'purchaseOrders', 'sales', 'saleItems', 'patients',
     'prescriptions', 'alerts', 'cashRegister', 'auditLog', 'returns', 'invoices', 'shifts',
-    'prep_transfers'
+    'prep_transfers', 'inventories', 'inventoryAdjustments'
   ]);
 
   _realtimeSubscription = sbClient.channel('flash-sync-channel')
@@ -655,11 +694,17 @@ function _setupRealtime(sbClient) {
       const storeName = _tableToStore[tableName] || tableName;
       const eventType = payload.eventType;
 
-      if (!_validStores.has(storeName)) return;
-
+      if (!_validStores.has(storeName) || _restoreInProgress) return;
+      if (storeName === 'settings' && ['supabase_url', 'supabase_key'].includes(payload.new?.key || payload.old?.key)) return;
+      if (storeName === 'users') invalidateLoginBackup();
       try {
         // Anti-écho : ignorer les changements qu'on a nous-même envoyés
         const _itemId = (payload.new?.id || payload.old?.id || payload.new?.key);
+        if (StockSync.protects(storeName)) {
+          if (eventType === 'DELETE') { StockSync.warn(storeName, _itemId); return; }
+          if (payload.new && await StockSync.merge(storeName, [payload.new])) _notifyUIChange(storeName);
+          return;
+        }
         if (_wasRecentlySynced(storeName, _itemId)) return;
 
         if (eventType === 'DELETE' && payload.old?.id) {
@@ -775,22 +820,77 @@ function _setupBroadcast(sbClient) {
   }
 }
 
+function checkSettingWrite(name, key) {
+  if (name === 'settings' && (key === 'supabase_url' || key === 'supabase_key')) {
+    throw new Error('Enregistrez ensemble l’adresse et la clé dans la configuration Cloud.');
+  }
+}
+
+// L'identité de la pharmacie et le stock sont verrouillés ensemble. Un autre
+// onglet ne peut ni intercaler une vente locale ni remplacer le projet vérifié.
+async function configureSupabase(url, key) {
+  const target = String(url || '').trim().replace(/\/+$/, '');
+  const apiKey = String(key || '').trim();
+  if (!target || !apiKey) throw new Error('Adresse et clé publique du serveur requises.');
+  let parsed;
+  try { parsed = new URL(target); } catch (_) {}
+  if (!parsed || !['https:', 'http:'].includes(parsed.protocol) || parsed.username ||
+      parsed.password || parsed.search || parsed.hash) throw new Error('Adresse du serveur invalide.');
+  const database = db || await initDB();
+  const stores = ['products','stock','lots','movements','sales','saleItems','returns',
+    'invoices','purchaseOrders','patients','prescriptions','syncQueue'];
+  const changed = await new Promise((resolve, reject) => {
+    const tx = database.transaction(['settings', ...stores], 'readwrite', { durability: 'strict' });
+    const settings = tx.objectStore('settings');
+    const address = settings.get('supabase_url');
+    const savedKey = settings.get('supabase_key');
+    let error, written = false;
+    tx.onabort = () => reject(error || tx.error || new Error('Configuration locale non enregistrée.'));
+    tx.oncomplete = () => resolve(written);
+    function refuse(message) {
+      error = new Error(message + ' Utilisez un profil de navigateur distinct. Les données locales sont conservées.');
+      tx.abort();
+    }
+    function save() {
+      settings.put({key:'supabase_url', value:target, _synced:true});
+      settings.put({key:'supabase_key', value:apiKey, _synced:true});
+      written = true;
+    }
+    savedKey.onsuccess = () => {
+      const previous = String(address.result?.value || '').trim().replace(/\/+$/, '');
+      if (previous) {
+        if (previous !== target) return refuse('Ce profil contient une autre pharmacie.');
+        if (savedKey.result?.value !== apiKey) save();
+        return;
+      }
+      // Une ancienne base sans adresse n'a aucune preuve de rattachement,
+      // y compris si la file d'opérations est vide. Lire uniquement les clés.
+      let remaining = stores.length;
+      for (const name of stores) {
+        const first = tx.objectStore(name).openKeyCursor();
+        first.onsuccess = () => {
+          if (first.result) return refuse('Cette caisse contient déjà des données locales sans projet associé.');
+          if (--remaining === 0) save();
+        };
+      }
+    };
+  });
+  if (changed) {
+    _invalidateCache('settings');
+    localStorage.removeItem('pharma_last_pull_ts');
+    resetSupabaseClient();
+    _supabaseInstance = null;
+    _lastSessionCheck = 0;
+  }
+}
+
 async function initDB() {
   // --- Magic Link Auto-Config ---
   const urlParams = new URLSearchParams(window.location.search);
 
+  // Un lien conservé dans les favoris ne doit jamais effacer le stock local.
   if (urlParams.get('reset') === 'true') {
-    return new Promise((resolve, reject) => {
-      const req = indexedDB.deleteDatabase(DB_NAME);
-      req.onsuccess = () => {
-        localStorage.clear();
-        window.location.href = window.location.pathname;
-      };
-      req.onerror = () => {
-        console.error("Failed to delete local DB");
-        resolve(); // proceed anyway
-      };
-    });
+    throw new Error('Réinitialisation par lien désactivée. Ouvrez l’application sans le paramètre reset.');
   }
 
   const sbUrl = urlParams.get('sb_url');
@@ -828,43 +928,13 @@ async function initDB() {
       if (sbUrl && sbKey) {
 
         try {
-          const settings = await dbGetAll('settings');
-          const existingUrl = settings.find(s => s.key === 'supabase_url')?.value;
-
-          // Si l'URL Supabase change = nouvelle pharmacie → vider les données locales
-          if (existingUrl && existingUrl.trim() !== sbUrl.trim()) {
-            console.log('[Flash] Nouvelle pharmacie détectée — nettoyage des données locales...');
-            db.close();
-            db = null;
-            await new Promise((res, rej) => {
-              const delReq = indexedDB.deleteDatabase(DB_NAME);
-              delReq.onsuccess = () => res();
-              delReq.onerror = () => res();
-              delReq.onblocked = () => res();
-            });
-            // Recharger la page pour recréer la DB fraîche avec le nouveau Magic Link
-            window.location.reload();
-            return;
-          }
-
-          const update = async (k, v) => {
-            const ex = settings.find(s => s.key === k);
-            if (ex) await dbPut('settings', { ...ex, value: v, updatedAt: Date.now() });
-            else await dbAdd('settings', { key: k, value: v, updatedAt: Date.now() });
-          };
-          await update('supabase_url', sbUrl);
-          await update('supabase_key', sbKey);
-
-          // Clean URL to hide keys and avoid re-triggering
+          await configureSupabase(sbUrl, sbKey);
           window.history.replaceState({}, document.title, window.location.pathname);
-
-          // Forcer un pull complet en supprimant le timestamp du dernier pull
-          localStorage.removeItem('pharma_last_pull_ts');
-
-          _supabaseInstance = null; // Force recreation
-          await getSupabaseClient();
         } catch (e) {
-          console.error('[DB] Magic Link failed:', e);
+          db.close();
+          db = null;
+          reject(e);
+          return;
         }
       }
       try {
@@ -1317,7 +1387,16 @@ const _dbCache = new Map();
 const _dbCacheTime = new Map(); // Timestamp du dernier cache
 // Sur mobile : ne PAS cacher les gros stores (products, movements, lots) pour éviter l'OOM
 const _mobileNoCacheStores = new Set(['products', 'movements', 'lots', 'auditLog', 'saleItems']);
-function _invalidateCache(storeName) { _dbCache.delete(storeName); _dbCacheTime.delete(storeName); if (window._invalidateDashCache) window._invalidateDashCache(); if (window._invalidateMetricsCache) window._invalidateMetricsCache(); }
+function _invalidateCache(storeName) {
+  _dbCache.delete(storeName);
+  _dbCacheTime.delete(storeName);
+  if (window._invalidateDashCache) window._invalidateDashCache();
+  if (window._invalidateMetricsCache) window._invalidateMetricsCache();
+}
+
+function invalidateLoginBackup() {
+  try { localStorage.removeItem('pharma_users_backup'); } catch (_) { /* stockage indisponible */ }
+}
 
 // ── Mise à jour chirurgicale du cache mémoire (sans le vider) ──
 // Utilisé par le pull incrémental pour fusionner les nouvelles données
@@ -1346,6 +1425,7 @@ function _updateCacheInPlace(storeName, newItems) {
   cached.forEach((item, i) => { if (item[keyField] != null) idxMap.set(item[keyField], i); });
   for (const item of newItems) {
     const k = item[keyField];
+    if (storeName === 'settings' && ['supabase_url', 'supabase_key'].includes(k)) continue;
     if (k != null && _isPendingDelete(storeName, k)) continue; // même garde que writeBatchToIDB
     if (k != null && idxMap.has(k)) {
       const existing = cached[idxMap.get(k)];
@@ -1367,87 +1447,6 @@ const _isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 const _cacheMaxItems = _isMobile ? 50000 : 500000; // Mobile: 50k (petits stores), PC: 500k
 const _cacheTTL = _isMobile ? 120000 : 600000; // Mobile: 2 min, PC: 10 min
 
-// Synchronisation automatique et bidirectionnelle des dates de péremption
-async function _syncProductExpiryToLots(productId, expiryDate) {
-  if (!productId || !expiryDate) return;
-  try {
-    if (window._isSyncingExpiry) return;
-    window._isSyncingExpiry = true;
-    const tx = db.transaction('lots', 'readwrite', { durability: 'strict' });
-    const store = tx.objectStore('lots');
-    const req = store.openCursor();
-    req.onsuccess = (event) => {
-      const cursor = event.target.result;
-      if (cursor) {
-        const lot = cursor.value;
-        if (lot.productId === productId && lot.status === 'active' && lot.expiryDate !== expiryDate) {
-          lot.expiryDate = expiryDate;
-          lot._updatedAt = Date.now();
-          lot._synced = false;
-          cursor.update(lot);
-        }
-        cursor.continue();
-      } else {
-        window._isSyncingExpiry = false;
-      }
-    };
-    req.onerror = () => { window._isSyncingExpiry = false; };
-  } catch (e) {
-    window._isSyncingExpiry = false;
-    console.warn('[DB] _syncProductExpiryToLots error:', e);
-  }
-}
-
-// Recalcule products.expiryDate = date du lot actif le plus proche avec quantity > 0
-// Appelée apres tout changement de lot (ajout, vente, retour)
-function _syncLotExpiryToProduct(productId) {
-  if (!productId) return;
-  // Eviter les appels recursifs
-  if (!window._syncExpiryQueue) window._syncExpiryQueue = new Set();
-  if (window._syncExpiryQueue.has(productId)) return;
-  window._syncExpiryQueue.add(productId);
-  setTimeout(() => {
-    window._syncExpiryQueue.delete(productId);
-    try {
-      // Lire tous les lots actifs avec stock > 0 pour ce produit
-      const txL = db.transaction('lots', 'readonly');
-      const storeL = txL.objectStore('lots');
-      const allDates = [];
-      const cursor = storeL.openCursor();
-      cursor.onsuccess = (event) => {
-        const cur = event.target.result;
-        if (cur) {
-          const lot = cur.value;
-          if (lot.productId === productId && lot.status === 'active' && (lot.quantity || 0) > 0 && lot.expiryDate) {
-            allDates.push(lot.expiryDate);
-          }
-          cur.continue();
-        } else {
-          // Calculer la date la plus proche parmi les lots actifs
-          const closestDate = allDates.length > 0
-            ? allDates.sort((a, b) => new Date(a) - new Date(b))[0]
-            : null;
-          // Mettre a jour products.expiryDate avec cette valeur
-          const txP = db.transaction('products', 'readwrite', { durability: 'strict' });
-          const storeP = txP.objectStore('products');
-          const reqP = storeP.get(productId);
-          reqP.onsuccess = () => {
-            const prod = reqP.result;
-            if (prod && prod.expiryDate !== closestDate) {
-              prod.expiryDate = closestDate;
-              prod._updatedAt = Date.now();
-              prod._synced = false;
-              storeP.put(prod);
-              console.log('[DB] expiryDate produit', productId, '->', closestDate || 'null (aucun stock actif)');
-            }
-          };
-        }
-      };
-    } catch (e) {
-      console.warn('[DB] _syncLotExpiryToProduct error:', e);
-    }
-  }, 200); // Delai court pour regrouper les appels lors d'une vente multi-articles
-}
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  GARDES DE PERMISSIONS — Bloque les écritures non autorisées en IndexedDB
@@ -1471,8 +1470,8 @@ const _DB_WRITE_GUARDS = {
   inventories:     { add: 'inventory_create',      put: 'inventory_edit',        delete: 'inventory_delete' },
 };
 
-function _checkWritePermission(storeName, op) {
-  if (_isSystemOp) return; // Opérations système autorisées (sync, seed, etc.)
+function _checkWritePermission(storeName, op, userWrite = false) {
+  if (_isSystemOp && !userWrite) return;
   const guard = _DB_WRITE_GUARDS[storeName];
   if (!guard) return; // Pas de garde sur ce store
   const requiredPerm = guard[op];
@@ -1495,7 +1494,15 @@ function _checkWritePermission(storeName, op) {
 
 async function dbAdd(storeName, data) {
   if (!db) await initDB();
+  checkSettingWrite(storeName, data.key);
+  if (storeName === 'products') {
+    const product = { ...data, id: data.id ?? StockLedger.id() };
+    await StockLedger.commit([product.id], ctx => ctx.add('products', product));
+    return product.id;
+  }
+  if (['stock', 'lots', 'movements'].includes(storeName)) throw new Error('Utilisez une transaction de stock.');
   _checkWritePermission(storeName, 'add');
+  if (storeName === 'users') invalidateLoginBackup();
   _invalidateCache(storeName);
   return new Promise((resolve, reject) => {
     try {
@@ -1512,15 +1519,6 @@ async function dbAdd(storeName, data) {
       req.onsuccess = () => {
         const resultId = req.result;
         resolve(resultId);
-        
-        // Auto-sync des dates de peremption
-        if (storeName === 'products' && data.expiryDate) {
-          _syncProductExpiryToLots(resultId || data.id, data.expiryDate);
-        } else if (storeName === 'lots' && data.productId) {
-          // Recalculer le minimum sur tous les lots actifs de ce produit
-          _syncLotExpiryToProduct(data.productId);
-        }
-
         if (window.NM && typeof window.NM.notifyMutation === 'function') {
           window.NM.notifyMutation(storeName);
         } else if (navigator.onLine) {
@@ -1539,7 +1537,22 @@ async function dbAdd(storeName, data) {
 
 async function dbPut(storeName, data) {
   if (!db) await initDB();
+  checkSettingWrite(storeName, data.key);
+  if (storeName === 'products') {
+    await StockLedger.commit([data.id], ctx => ctx.put('products', data));
+    return data.id;
+  }
+  if (storeName === 'lots') {
+    await StockLedger.commit([data.productId], ctx => {
+      const lot = ctx.lots(data.productId).find(l => l.id === data.id);
+      if (!lot || lot.quantity !== data.quantity || StockLedger.version(lot) !== StockLedger.version(data)) throw StockLedger.conflict();
+      ctx.saveLot(lot, data);
+    });
+    return data.id;
+  }
+  if (storeName === 'stock' || storeName === 'movements') throw new Error('Utilisez une transaction de stock.');
   _checkWritePermission(storeName, 'put');
+  if (storeName === 'users') invalidateLoginBackup();
   _invalidateCache(storeName);
   return new Promise((resolve, reject) => {
     try {
@@ -1553,17 +1566,10 @@ async function dbPut(storeName, data) {
     const tx = db.transaction(storeName, 'readwrite', { durability: 'strict' });
       const store = tx.objectStore(storeName);
       const req = store.put({ ...data, _updatedAt: Date.now(), _synced: false });
-      req.onsuccess = () => {
+      tx.oncomplete = () => {
+        _invalidateCache(storeName);
         resolve(req.result);
-        
-        // Auto-sync des dates de peremption
-        if (storeName === 'products' && data.expiryDate) {
-          _syncProductExpiryToLots(data.id, data.expiryDate);
-        } else if (storeName === 'lots' && data.productId) {
-          // Declencher le recalcul du minimum meme si seule la quantite a change (vente FEFO)
-          _syncLotExpiryToProduct(data.productId);
-        }
-
+        if (storeName === 'sessions') return;
         if (window.NM && typeof window.NM.notifyMutation === 'function') {
           window.NM.notifyMutation(storeName);
         } else if (navigator.onLine) {
@@ -1572,7 +1578,7 @@ async function dbPut(storeName, data) {
         _notifyUIChange(storeName);
       };
       req.onerror = () => { _reportIDBError(storeName, 'put', req.error); resolve(null); };
-      tx.onerror = () => { _reportIDBError(storeName, 'put(tx)', tx.error); resolve(null); };
+      tx.onabort = () => { _reportIDBError(storeName, 'put(tx)', tx.error); resolve(null); };
     } catch (e) {
       _reportIDBError(storeName, 'put(exception)', e);
       resolve(null);
@@ -1599,7 +1605,8 @@ async function dbGet(storeName, id) {
 async function dbGetAll(storeName, indexName, query) {
   if (!db) { console.warn('[DB] Base non initialisée, tentative de reconnexion...'); await initDB(); }
   // Cache mémoire : retourner immédiatement si dispo et pas expiré
-  if (!indexName && query === undefined && _dbCache.has(storeName)) {
+  const useCache = !StockSync.protects(storeName) && !['users', 'syncQueue'].includes(storeName);
+  if (useCache && !indexName && query === undefined && _dbCache.has(storeName)) {
     const cacheAge = Date.now() - (_dbCacheTime.get(storeName) || 0);
     if (cacheAge < _cacheTTL) {
       return _dbCache.get(storeName);
@@ -1621,7 +1628,7 @@ async function dbGetAll(storeName, indexName, query) {
       req.onsuccess = () => {
         const result = req.result || [];
         // Cache adaptatif : pas les gros stores sur mobile
-        const canCache = !indexName && query === undefined
+        const canCache = useCache && !indexName && query === undefined
           && result.length < _cacheMaxItems
           && !(_isMobile && _mobileNoCacheStores.has(storeName));
         if (canCache) {
@@ -1630,11 +1637,12 @@ async function dbGetAll(storeName, indexName, query) {
         }
         resolve(result);
       };
-      req.onerror = () => { console.error(`[DB] Erreur lecture ${storeName}:`, req.error); resolve([]); };
-      tx.onerror = () => { console.error(`[DB] Transaction erreur ${storeName}`); resolve([]); };
+      const failed = () => StockSync.protects(storeName) ? reject(tx.error || req.error || new Error('Lecture de stock impossible')) : resolve([]);
+      req.onerror = failed;
+      tx.onabort = failed;
     } catch (e) {
-      console.error(`[DB] Exception dans dbGetAll(${storeName}):`, e);
-      resolve([]); // Ne jamais rejeter pour éviter les cascades d'erreurs
+      if (StockSync.protects(storeName)) reject(e);
+      else resolve([]);
     }
   });
 }
@@ -1770,7 +1778,10 @@ async function _loadPendingDeletes() {
 
 async function dbDelete(storeName, id) {
   if (!db) await initDB();
+  checkSettingWrite(storeName, id);
+  if (StockSync.protects(storeName)) throw new Error('Suppression directe interdite. Utilisez une opération tracée.');
   _checkWritePermission(storeName, 'delete');
+  if (storeName === 'users') invalidateLoginBackup();
   _invalidateCache(storeName);
   return new Promise((resolve, reject) => {
     try {
@@ -1883,6 +1894,9 @@ async function dbStockValue(stockMap) {
 async function dbBulkPut(storeName, dataArray) {
   if (!db) await initDB();
   if (!dataArray || dataArray.length === 0) return { count: 0, rejected: [] };
+  if (storeName === 'settings') for (const item of dataArray) checkSettingWrite(storeName, item.key);
+  if (StockSync.protects(storeName)) throw new Error('Import de stock hors transaction interdit.');
+  if (storeName === 'users') invalidateLoginBackup();
   _invalidateCache(storeName);
 
   return new Promise((resolve, reject) => {
@@ -1954,9 +1968,11 @@ async function dbBulkPut(storeName, dataArray) {
 async function dbTransactionBulk(operations) {
   if (!db) await initDB();
   if (!operations || operations.length === 0) return [];
+  for (const op of operations) checkSettingWrite(op.store, op.data?.key);
   const storeNames = [...new Set(operations.map(o => o.store))];
   for (const s of storeNames) {
     const op = operations.find(o => o.store === s);
+    if (StockSync.protects(s)) throw new Error('Écriture de stock hors transaction interdite.');
     _checkWritePermission(s, op.type === 'add' ? 'add' : 'put');
   }
   storeNames.forEach(s => _invalidateCache(s));
@@ -2013,14 +2029,7 @@ async function writeAudit(action, entity, entityId, details, userId) {
   }
 }
 
-// ── Détection de « ventes fantômes » (Lot 1 hardening) ──
-// La finalisation d'une vente écrit 'sales' dans une transaction, puis
-// saleItems/stock/movements/lots dans une SECONDE transaction distincte
-// (js/pages/pos.js, _validerVenteLogic). Une coupure entre les deux laisse
-// une vente encaissée sans aucun article lié ni impact stock. Détection
-// pure lecture seule — AUCUNE réparation ni suppression automatique : une
-// vente ambiguë doit être signalée et traitée par une procédure guidée,
-// jamais « nettoyée » silencieusement (règle absolue du hardening).
+// Détection des anciens tickets sans lignes. Le contrôle est en lecture seule.
 const _orphanSaleAlertedIds = new Set(); // évite de re-signaler la même vente à chaque appel dans une session
 async function detectOrphanSales(minAgeMs) {
   minAgeMs = minAgeMs || 5 * 60 * 1000; // 5 min : laisse le temps à la transaction bulk de s'exécuter normalement
@@ -2162,6 +2171,10 @@ async function _processDeleteQueue(sb) {
   if (pending.length === 0) return;
 
   for (const tomb of pending) {
+    if (StockSync.protects(tomb.storeName)) {
+      StockSync.warn(tomb.storeName, tomb.recordId);
+      continue;
+    }
     if ((window.NM && !window.NM.isOnline()) || !navigator.onLine) {
       throw new Error('network_offline');
     }
@@ -2193,7 +2206,7 @@ async function syncToSupabase(isManual = false) {
 }
 
 async function _internalSyncToSupabase() {
-  if (_syncInProgress) return;
+  if (_syncInProgress || _restoreInProgress) return;
   _syncInProgress = true;
   _showSyncIndicator(true);
 
@@ -2202,7 +2215,15 @@ async function _internalSyncToSupabase() {
 
   try {
     const sb = await getSupabaseClient();
-    if (!sb) return;
+    if (!sb) {
+      if ((await StockSync.pendingOperations()).length && (await dbGetByKey('settings', 'supabase_url'))?.value) {
+        throw new Error('Connexion Supabase indisponible. Stock en attente.');
+      }
+      return;
+    }
+    await _checkSyncAccess(sb);
+    totalPendingCount = await StockSync.flush(sb);
+    _hasMorePending = totalPendingCount === 100;
 
     // Propager les suppressions en attente AVANT les upserts, pour minimiser
     // la fenêtre pendant laquelle un pull pourrait encore résurrecter un
@@ -2240,16 +2261,14 @@ async function _internalSyncToSupabase() {
       }
     }
 
-    // Envoi SÉQUENTIEL et par ordre de priorité absolue (ventes d'abord, catalogues ensuite)
+    // Un conflit bloque les lignes dépendantes de ce produit pour ce cycle.
+    const heldProducts = new Set();
     const storesToSync = [
-      'sales', 'saleItems', 'cashRegister', 'movements', 'auditLog', 'returns', 'invoices',
+      'sales', 'saleItems', 'cashRegister', 'auditLog', 'returns', 'invoices',
       'patients', 'prescriptions', 'alerts', 'shifts', 'prep_transfers',
-      'stock', 'lots', 'purchaseOrders', 'suppliers',
-      'insurances', 'insurancePayments', // <-- Assurances synchronisées au cloud
-      'stockValueSnapshots', // <-- Historique de la valeur du stock
-      'users', 'settings',
-      'products' // Très lourd (33k+), toujours en dernier !
-    ].filter(function (sn) { return !_missingTablesPush[sn]; });
+      'products', 'stock', 'lots', 'movements', 'purchaseOrders', 'suppliers',
+      'insurances', 'insurancePayments', 'stockValueSnapshots', 'users', 'settings'
+    ].filter(sn => StockSync.protects(sn) || !_missingTablesPush[sn]);
 
     // Cache des colonnes invalides : éviter les 400 inutiles
     // Colonnes CONNUES comme inexistantes dans Supabase (fallback hardcodé)
@@ -2279,7 +2298,21 @@ async function _internalSyncToSupabase() {
     };
     var _colCache = {};
     try { 
-      _colCache = JSON.parse(localStorage.getItem('pharma_bad_columns') || '{}'); 
+      _colCache = JSON.parse(localStorage.getItem('pharma_bad_columns') || '{}');
+      // Redécouvrir une seule fois les colonnes ajoutées par la migration.
+      if (!localStorage.getItem('pharma_stock_schema_9_13_8')) {
+        const changes = {
+          stock: ['lastMovementId'],
+          movements: ['stockAfter','subType','lotNumber','reference','note','invoiceRef'],
+          lots: ['invoiceId','invoiceRef','location','initialQuantity','purchasePrice','salePrice'],
+          saleItems: ['lotAllocations','stockUnitFactor','saleMode','lotNumber']
+        };
+        for (const [table, columns] of Object.entries(changes)) {
+          if (Array.isArray(_colCache[table])) _colCache[table] = _colCache[table].filter(col => !columns.includes(col));
+        }
+        localStorage.setItem('pharma_bad_columns', JSON.stringify(_colCache));
+        localStorage.setItem('pharma_stock_schema_9_13_8','1');
+      }
     } catch (e) { }
     // Fusionner le hardcodé avec le cache dynamique
     for (var tbl in _knownBadCols) {
@@ -2296,15 +2329,25 @@ async function _internalSyncToSupabase() {
         throw new Error('network_offline');
       }
 
+      const protectedStore = StockSync.protects(storeName);
+      const productKey = item => storeName === 'products' ? item.id : item.productId;
+      let candidates;
       try {
         const all = await dbGetAll(storeName);
-        let pending = all.filter(item => item._synced === false);
+        candidates = all;
+        if (protectedStore) {
+          for (const item of all) if (item._stockConflict) heldProducts.add(productKey(item));
+        }
+        let pending = all.filter(item => item._synced === false && !item._stockOp && !item._stockConflict &&
+          !(storeName === 'settings' && ['supabase_url', 'supabase_key'].includes(item.key)) &&
+          (!protectedStore || !heldProducts.has(productKey(item))));
 
         if (pending.length === 0) continue;
         
         // Chunking (Anti-Head-of-Line Blocking) : 
         // Traiter max 500 items par table par passe pour laisser la place aux ventes urgentes
         if (pending.length > 500) {
+          if (protectedStore) for (const row of pending.slice(500)) heldProducts.add(productKey(row));
           pending = pending.slice(0, 500);
           _hasMorePending = true;
         }
@@ -2403,23 +2446,23 @@ async function _internalSyncToSupabase() {
           var storeBadCols = _colCache[storeName] || [];
           if (storeBadCols.length > 0) {
             for (var bi = 0; bi < storeBadCols.length; bi++) {
-              delete payload[storeBadCols[bi]];
+              const field = storeBadCols[bi];
+              if (!StockSync.protects(storeName) || !['id', 'updatedAt', 'productId', 'quantity'].includes(field)) delete payload[field];
             }
           }
 
           return payload;
         });
 
-        var currentPayloads = payloads.filter(p => {
-          if (!p) return false;
-          // Purger les vieux IDs 'virtual_' qui font planter Supabase (invalid type bigint)
-          if ((typeof p.id === 'string' && p.id.startsWith('virtual_')) || 
-              (typeof p.lotId === 'string' && p.lotId.startsWith('virtual_'))) {
-            _dbPutRaw(storeName, { ...p, _synced: true }).catch(()=>{});
-            return false;
-          }
-          return true;
-        });
+        // Ne jamais réécrire un instantané filtré dans IndexedDB pour masquer
+        // un ancien identifiant virtuel. Isoler la ligne pour révision.
+        const virtual = pending.filter(p => [p.id, p.lotId].some(id => String(id).startsWith('virtual_')));
+        if (virtual.length && protectedStore) {
+          for (const row of virtual) heldProducts.add(productKey(row));
+          await StockSync.merge(storeName, virtual, 'conflict');
+        }
+        const virtualIds = new Set(virtual.map(p => p.id));
+        let currentPayloads = payloads.filter(p => p && !virtualIds.has(p.id));
 
         let retries = 0;
         const maxRetries = 10;
@@ -2459,7 +2502,9 @@ async function _internalSyncToSupabase() {
             }
 
             const batch = currentPayloads.slice(bi, bi + PUSH_BATCH);
-            const { error } = await _withTimeout(
+            const { error } = StockSync.protects(storeName)
+              ? await StockSync.send(sb, storeName, batch, pending, heldProducts)
+              : await _withTimeout(
               sb
                 .from(storeName === 'users' ? 'app_users' : storeName)
                 .upsert(batch, {
@@ -2474,13 +2519,9 @@ async function _internalSyncToSupabase() {
               break;
             }
 
-            // Marquer les items de ce batch comme synchronisés
-            const batchPending = pending.slice(bi, bi + PUSH_BATCH);
-            for (const item of batchPending) {
-              item._synced = true;
-              await _dbPutRaw(storeName, item);
-              // Anti-écho : marquer pour ignorer l'événement Realtime retour
-              _markAsSynced(storeName, item.id || item.key);
+            if (!StockSync.protects(storeName)) {
+              const keys = new Set(batch.map(p => p.id ?? p.key));
+              await StockSync.merge(storeName, pending.filter(p => keys.has(p.id ?? p.key)), 'ack');
             }
           }
 
@@ -2491,7 +2532,7 @@ async function _internalSyncToSupabase() {
 
           const errorMsg = lastError?.message || '';
 
-          if (_isMissingTableErrorPush(errorMsg)) {
+          if (!protectedStore && _isMissingTableErrorPush(errorMsg)) {
             _markTableMissingPush(storeName);
             lastError = null;
             allSuccess = true; // Table absente : rien à réessayer, ne pas bloquer les autres stores
@@ -2505,7 +2546,7 @@ async function _internalSyncToSupabase() {
 
           if (colMatch && retries < maxRetries) {
             const badCol = colMatch[1];
-            // On ne log que si c'est une nouvelle découverte
+            if (StockSync.protects(storeName) && ['id', 'productId', 'quantity', 'updatedAt'].includes(badCol)) break;
             if (!_colCache[storeName] || !_colCache[storeName].includes(badCol)) {
               console.log('[Flash] ⚡ ' + storeName + ': apprentissage nouvelle colonne local-only \'' + badCol + '\'');
             }
@@ -2535,9 +2576,14 @@ async function _internalSyncToSupabase() {
           // précis était explicitement masqué ici. Un refus RLS est un
           // signal utile (ex: connexion anonyme qui échoue réellement) et
           // ne doit jamais être caché à l'utilisateur qui diagnostique.
+          if (protectedStore) for (const row of pending) heldProducts.add(productKey(row));
           console.error(`[Flash] ❌ ${storeName}:`, lastError.message || lastError);
         }
       } catch (storeError) {
+        if (protectedStore) {
+          if (!candidates) throw storeError;
+          for (const row of candidates) if (row._synced === false) heldProducts.add(productKey(row));
+        }
         // Garde null-safe : storeError peut être null si une promesse rejette avec null
         if (storeError?.message === 'network_offline') {
           throw storeError; // Propager pour arrêter le sync global
@@ -2555,7 +2601,7 @@ async function _internalSyncToSupabase() {
       const deviceStatus = {
         name: currentDeviceName,
         last_sync: Date.now(),
-        pending: 0,
+        pending: heldProducts.size + (_hasMorePending ? 1 : 0),
         online: !AppState._confirmedOffline,
         type: isMobileDevice ? 'mobile' : 'desktop'
       };
@@ -2595,7 +2641,7 @@ async function _internalSyncToSupabase() {
       }
     } catch (e) { }
 
-    if (totalPendingCount > 0) console.log(`[Flash] ⚡ Sync terminée — ${totalPendingCount} éléments envoyés`);
+    if (totalPendingCount > 0) console.log('[Flash] Éléments à synchroniser', totalPendingCount, 'produits en attente', heldProducts.size);
 
     // ── BROADCAST : Notifier les autres appareils instantanément ──
     if (totalPendingCount > 0 && _broadcastChannel) {
@@ -2664,7 +2710,7 @@ async function pullFromSupabase(isManual = false, onProgress = null) {
 }
 
 async function _internalPullFromSupabase(isManual = false, onProgress = null) {
-  if (_isPulling) return;
+  if (_isPulling || _restoreInProgress) return;
   _isPulling = true;
   _isSystemOp = true;
   const _pullLockTimeout = setTimeout(() => { _isPulling = false; _isSystemOp = false; }, 45000);
@@ -2673,6 +2719,7 @@ async function _internalPullFromSupabase(isManual = false, onProgress = null) {
   try {
     const sb = await getSupabaseClient();
     if (!sb) return;
+    await _checkSyncAccess(sb);
 
     // ── Cache des TABLES absentes sur CE projet Supabase (schéma pas à jour) ──
     // Certaines pharmacies tournent sur un projet Supabase dont le schéma n'a pas
@@ -2723,13 +2770,14 @@ async function _internalPullFromSupabase(isManual = false, onProgress = null) {
       'products', 'lots', 'stock', 'movements', 'suppliers', 'purchaseOrders',
       'sales', 'saleItems', 'patients', 'prescriptions', 'alerts',
       'cashRegister', 'auditLog', 'returns', 'invoices', 'shifts', 'prep_transfers',
-      'insurances', 'insurancePayments', 'stockValueSnapshots'
+      'insurances', 'insurancePayments', 'stockValueSnapshots', 'inventories', 'inventoryAdjustments'
     ].filter(function (sn) { return isManual || !_missingTables[sn]; });
 
     // ── PULL INCRÉMENTAL (Delta Sync) ──
     // Auto-pull : ne récupérer que les données modifiées depuis le dernier pull
     // Pull manuel : récupérer TOUT (pour setup initial ou récupération)
     const lastPullKey = 'pharma_last_pull_ts';
+    const pullStarted = Date.now();
     const lastPullTs = isManual ? null : localStorage.getItem(lastPullKey);
     // updatedAt dans Supabase est un BIGINT (millisecondes), PAS une date ISO
     const pullSince = lastPullTs ? parseInt(lastPullTs) : null;
@@ -2762,7 +2810,7 @@ async function _internalPullFromSupabase(isManual = false, onProgress = null) {
         }
         return localItem;
       }).filter(item => {
-        if (storeName === 'settings' && item.status === 'DELETED') return false;
+        if (storeName === 'settings' && (item.status === 'DELETED' || ['supabase_url', 'supabase_key'].includes(item.key))) return false;
         // Ne jamais réécrire un enregistrement supprimé localement tant que
         // sa suppression distante n'est pas confirmée (évite la résurrection).
         var kProp = (storeName === 'settings') ? 'key' : 'id';
@@ -2770,6 +2818,8 @@ async function _internalPullFromSupabase(isManual = false, onProgress = null) {
         return true;
       });
       if (prepared.length === 0) return 0;
+      if (storeName === 'users') invalidateLoginBackup();
+      if (StockSync.protects(storeName)) return StockSync.merge(storeName, prepared);
 
       var keyProp = (storeName === 'settings') ? 'key' : 'id';
 
@@ -2924,33 +2974,23 @@ async function _internalPullFromSupabase(isManual = false, onProgress = null) {
                 // PostgreSQL convertit les noms non-quotés en minuscules.
                 // Pour insurances et insurancePayments, la colonne s'appelle "updatedat".
                 let updatedAtCol = _insTablesNoCamel.includes(tn.toLowerCase()) ? 'updatedat' : 'updatedAt';
-                let queryResult = await _withTimeout(
-                  sb.from(tn)
-                    .select('*')
-                    .gte(updatedAtCol, pullSince)
-                    .order(updatedAtCol, { ascending: true })
-                    .limit(5000)
-                );
-
-                // Si la colonne n'existe pas, on bascule dynamiquement sur l'autre casse
-                if (queryResult.error && (
-                  queryResult.error.code === '42703' || 
-                  queryResult.error.message?.includes('column') || 
-                  queryResult.error.message?.includes('does not exist')
-                )) {
-                  const fallbackCol = updatedAtCol === 'updatedAt' ? 'updatedat' : 'updatedAt';
-                  console.log(`[Flash] Basculement de colonne pour ${tn} : ${updatedAtCol} ➔ ${fallbackCol}`);
-                  queryResult = await _withTimeout(
-                    sb.from(tn)
-                      .select('*')
-                      .gte(fallbackCol, pullSince)
-                      .order(fallbackCol, { ascending: true })
-                      .limit(5000)
-                  );
+                const data = [];
+                for (let offset = 0; ; offset += 500) {
+                  const fetchPage = col => {
+                    let query = sb.from(tn).select('*').gte(col, Math.max(0, pullSince - 60000))
+                      .order(col, { ascending: true });
+                    if (StockSync.protects(sn)) query = query.order('id', { ascending: true });
+                    return _withTimeout(query.range(offset, offset + 499));
+                  };
+                  let page = await fetchPage(updatedAtCol);
+                  if (page.error && (page.error.code === '42703' || /column/i.test(page.error.message))) {
+                    updatedAtCol = updatedAtCol === 'updatedAt' ? 'updatedat' : 'updatedAt';
+                    page = await fetchPage(updatedAtCol);
+                  }
+                  if (page.error) return { sn, data: null, error: page.error };
+                  data.push(...(page.data || []));
+                  if (!page.data || page.data.length < 500) break;
                 }
-
-                const { data, error } = queryResult;
-                if (error) return { sn, data: null, error };
                 return { sn, data, error: null };
               } catch (e) { return { sn, data: null, error: e }; }
             }));
@@ -2981,7 +3021,8 @@ async function _internalPullFromSupabase(isManual = false, onProgress = null) {
                 if (count > 0) {
                   hasChanges = true;
                   totalItemsPulled += count;
-                  _updateCacheInPlace(r.sn, r.data);
+                  if (!StockSync.protects(r.sn)) _updateCacheInPlace(r.sn, r.data);
+                  else _notifyUIChange(r.sn);
                 }
               }
             }
@@ -3027,7 +3068,9 @@ async function _internalPullFromSupabase(isManual = false, onProgress = null) {
               const batch = [];
               for (let j = 0; j < 5 && (offset + j * fetchLimit) < totalCount; j++) {
                 const o = offset + j * fetchLimit;
-                batch.push(_withTimeout(sb.from(tableName).select('*').range(o, o + fetchLimit - 1)));
+                let query = sb.from(tableName).select('*');
+                if (StockSync.protects(storeName)) query = query.order('id', { ascending: true });
+                batch.push(_withTimeout(query.range(o, o + fetchLimit - 1)));
               }
               const results = await Promise.all(batch);
               for (const res of results) {
@@ -3060,7 +3103,8 @@ async function _internalPullFromSupabase(isManual = false, onProgress = null) {
             if (storeItemCount > 0) {
               hasChanges = true;
               totalItemsPulled += storeItemCount;
-              _invalidateCache(storeName); // Full pull : vider le cache pour re-read complet
+              _invalidateCache(storeName);
+              if (StockSync.protects(storeName)) _notifyUIChange(storeName);
             }
           }
         }
@@ -3124,7 +3168,7 @@ async function _internalPullFromSupabase(isManual = false, onProgress = null) {
     // Si certains stores ont échoué, ne pas avancer le curseur : le prochain pull doit
     // re-tenter depuis le dernier timestamp valide pour récupérer les données manquantes.
     if (_failedPullStores.size === 0) {
-      localStorage.setItem(lastPullKey, String(Date.now()));
+      localStorage.setItem(lastPullKey, String(pullStarted));
     } else {
       console.warn(`[Flash] Pull partiel — ${_failedPullStores.size} store(s) échoués, timestamp non avancé:`, [..._failedPullStores].join(', '));
       // Forcer un pull complet au prochain démarrage pour récupérer les données manquantes
@@ -3207,6 +3251,7 @@ async function forceSyncAll() {
   console.log('[Flash] 🔄 Force sync: marquage de tous les items...');
 
   for (const s of stores) {
+    if (StockSync.protects(s)) continue; // ne pas republier une ancienne copie du stock
     const all = await dbGetAll(s);
     if (all.length === 0) continue;
 
@@ -3239,69 +3284,100 @@ async function forceSyncAll() {
  * - Backup silencieux dans localStorage toutes les 30 minutes
  * - Structure : pharma_backup_<date> = JSON de toutes les données
  */
+// La copie volumineuse reste locale au navigateur. L'export JSON reste indispensable.
+async function localSnapshot(key, value) {
+  const database = await new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME + '_backups', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('copies');
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = database.transaction('copies', value ? 'readwrite' : 'readonly', { durability: 'strict' });
+      const copies = tx.objectStore('copies');
+      const req = value ? copies.put(value, key) : copies.get(key);
+      tx.oncomplete = () => resolve(req.result);
+      tx.onabort = () => reject(tx.error || new Error('Copie locale impossible.'));
+    });
+  } finally { database.close(); }
+}
+
+// Empreinte du contenu JSON par blocs pour éviter une seconde copie du grand historique.
+// Elle détecte une copie tronquée ou modifiée, sans certifier l'auteur du fichier.
+async function backupFingerprint(data) {
+  const bytes = new TextEncoder();
+  const hash = async value => {
+    const raw = await crypto.subtle.digest('SHA-256', bytes.encode(JSON.stringify(value)));
+    return Array.from(new Uint8Array(raw),b=>b.toString(16).padStart(2,'0')).join('');
+  };
+  const manifest = [];
+  for (const name of Object.keys(data).sort()) {
+    const items = data[name];
+    if (!Array.isArray(items)) throw new Error('Table de sauvegarde invalide.');
+    const sums = [];
+    for (let i=0; i<items.length; i+=4096) sums.push(await hash(items.slice(i,i+4096)));
+    manifest.push([name,items.length,sums]);
+  }
+  return hash(manifest);
+}
+
+async function buildBackup() {
+  const stores = [
+    'products', 'lots', 'stock', 'movements', 'suppliers', 'purchaseOrders',
+    'sales', 'saleItems', 'patients', 'prescriptions', 'alerts',
+    'cashRegister', 'auditLog', 'users', 'settings', 'returns', 'prep_transfers', 'invoices',
+    'inventories', 'inventoryAdjustments', 'syncQueue'
+  ];
+
+  const backup = {
+    version: window.APP_VERSION || '9.4.1',
+    exportedAt: new Date().toISOString(),
+    exportedBy: AppState.currentUser?.name || 'Système',
+    pharmacy: null,
+    data: {}
+  };
+
+  backup.data = await readSnapshot(stores);
+
+  // Récupérer le nom de la pharmacie pour le backup
+  const settings = backup.data.settings || [];
+  backup.pharmacy = settings.find(s => s.key === 'pharmacy_name')?.value || 'OrdiveX';
+  if (globalThis.crypto?.subtle) {
+    backup.format = 'ordivex-sha256-v1';
+    backup.checksum = await backupFingerprint(backup.data);
+  }
+  return backup;
+}
+
 async function autoBackupToStorage() {
   try {
-    const stores = [
-      'products', 'lots', 'stock', 'movements', 'suppliers', 'purchaseOrders',
-      'sales', 'saleItems', 'patients', 'prescriptions', 'alerts',
-      'cashRegister', 'auditLog', 'users', 'settings', 'returns', 'prep_transfers',
-      'inventories', 'inventoryAdjustments'
-    ];
-
-    const backup = {
-      version: window.APP_VERSION || '9.4.1',
-      exportedAt: new Date().toISOString(),
-      exportedBy: AppState.currentUser?.name || 'Système',
-      pharmacy: null,
-      data: {}
-    };
-
-    for (const s of stores) {
-      backup.data[s] = await dbGetAll(s);
-    }
-
-    // Récupérer le nom de la pharmacie pour le backup
-    const settings = backup.data.settings || [];
-    backup.pharmacy = settings.find(s => s.key === 'pharmacy_name')?.value || 'OrdiveX';
-
-    // Fiabilisation (signalé par l'utilisateur) : sur une pharmacie avec
-    // beaucoup de données (ventes/mouvements accumulés), le backup complet
-    // ci-dessous dépasse régulièrement 4 Mo et est alors silencieusement
-    // ABANDONNÉ (voir plus bas) — la récupération locale des comptes
-    // utilisateurs après une coupure de courant (_recoverUsersFromLocalBackup)
-    // ne fonctionnait donc quasiment jamais sur ces pharmacies précisément,
-    // les plus grosses, pas les petites. La table "users" reste minuscule
-    // (quelques comptes du personnel) quelle que soit la taille du reste de
-    // la base : on la sauvegarde ICI séparément, SANS la limite de taille,
-    // pour qu'elle réussisse systématiquement même quand le backup complet
-    // doit être abandonné.
+    const backup = await buildBackup();
+    const settings = backup.data.settings;
+    saveLoginBackup(backup.data);
+    // Le succès de localStorage.setItem ne garantit pas la persistance après
+    // un arrêt brutal de Chrome. Attendre la transaction stricte, même si le
+    // fichier est assez petit pour conserver aussi les sept copies quotidiennes.
+    let committed = false;
     try {
-      localStorage.setItem('pharma_users_backup', JSON.stringify({ users: backup.data.users, savedAt: Date.now() }));
-    } catch (e) {
-      console.warn('[Backup] Échec de la sauvegarde dédiée des utilisateurs:', e);
+      await localSnapshot('latest/' + accountScope(settings), backup);
+      committed = true;
+    } catch (error) {
+      console.warn('[Backup] Écriture durable impossible', error.name);
+      window.UI?.toast?.('Sauvegarde durable impossible. Exportez une copie sur un autre support.', 'error', 9000);
     }
-
-    // Stocker dans localStorage (backup silencieux)
-    const key = `pharma_auto_backup_${new Date().toISOString().split('T')[0]}`;
-    const json = JSON.stringify(backup);
-    // Vérifier que la taille ne dépasse pas 4 MB (limite localStorage ~5-10 MB)
-    if (json.length > 4 * 1024 * 1024) {
-      // Base volumineuse : stockage cloud uniquement si on est en ligne
-      localStorage.setItem('pharma_last_backup', new Date().toISOString());
-      return backup;
+    try {
+      const key = 'pharma_auto_backup_' + backup.exportedAt.slice(0, 10);
+      const json = JSON.stringify(backup);
+      if (json.length <= 4 * 1024 * 1024) {
+        localStorage.setItem(key, json);
+        Object.keys(localStorage).filter(k => k.startsWith('pharma_auto_backup_'))
+          .sort().reverse().slice(7).forEach(k => localStorage.removeItem(k));
+      }
+    } catch (_) { /* Copie quotidienne facultative. */ }
+    if (committed) {
+      try { localStorage.setItem('pharma_last_backup', backup.exportedAt); } catch (_) {}
     }
-    localStorage.setItem(key, json);
-    localStorage.setItem('pharma_last_backup', new Date().toISOString());
-
-    // Nettoyer les vieux backups (garder seulement les 7 derniers jours)
-    const keysToDelete = Object.keys(localStorage)
-      .filter(k => k.startsWith('pharma_auto_backup_'))
-      .sort()
-      .reverse()
-      .slice(7);
-    keysToDelete.forEach(k => localStorage.removeItem(k));
-
-    console.log('[Backup] ✅ Sauvegarde automatique effectuée:', key);
     return backup;
   } catch (e) {
     console.warn('[Backup] Échec backup automatique:', e);
@@ -3313,8 +3389,11 @@ async function autoBackupToStorage() {
  * BACKUP MANUEL : Télécharge un fichier JSON complet (déclenché par bouton)
  */
 async function doBackup() {
+  return downloadBackup(await autoBackupToStorage());
+}
+
+async function downloadBackup(backup) {
   try {
-    const backup = await autoBackupToStorage();
     if (!backup) throw new Error('Échec de la génération du backup');
 
     const json = JSON.stringify(backup, null, 2);
@@ -3397,137 +3476,274 @@ function startAutoPull() {
   };
 }
 
-/**
- * RÉCUPÉRATION CIBLÉE DES UTILISATEURS DEPUIS UNE SAUVEGARDE LOCALE
- *
- * Fiabilisation (signalé par l'utilisateur) : une coupure de courant brutale
- * peut corrompre IndexedDB (écriture interrompue en plein milieu — voir aussi
- * durability:'strict' ajouté sur toutes les transactions d'écriture, qui
- * réduit le RISQUE que ça arrive, mais ne peut pas le garantir à 100%, c'est
- * en partie un risque matériel/OS hors de portée du JS). Si la table "users"
- * locale se retrouve vide après coup, Auth.login() exigeait jusqu'ici une
- * resynchronisation RÉSEAU avant d'abandonner — si le réseau (routeur/box)
- * n'est pas non plus encore revenu après la coupure, la connexion restait
- * bloquée malgré des identifiants corrects.
- *
- * autoBackupToStorage() (démarrage + toutes les 30 min) garde déjà une copie
- * de secours de TOUTES les tables dans localStorage, un stockage distinct
- * d'IndexedDB. On restaure ICI uniquement la table "users" depuis la
- * sauvegarde la plus récente — jamais les autres tables, pour ne jamais
- * écraser des ventes/mouvements plus récents que cette sauvegarde avec un
- * restoreFromBackup() complet, qui lui est un outil bien plus lourd
- * (confirmation, wipe total) réservé à une action explicite de l'admin.
- */
-async function _recoverUsersFromLocalBackup() {
-  try {
-    // 1. Sauvegarde dédiée "pharma_users_backup" — toujours à jour (posée à
-    // chaque autoBackupToStorage, SANS la limite de 4 Mo du backup complet),
-    // donc la source la plus fiable sur une pharmacie avec beaucoup de
-    // données, où le backup complet ci-dessous est régulièrement abandonné.
-    try {
-      const dedicated = JSON.parse(localStorage.getItem('pharma_users_backup') || 'null');
-      const dedicatedUsers = dedicated && dedicated.users;
-      if (Array.isArray(dedicatedUsers) && dedicatedUsers.length > 0) {
-        for (const u of dedicatedUsers) {
-          await dbPut('users', u);
-        }
-        console.warn(`[Recovery] ${dedicatedUsers.length} utilisateur(s) restauré(s) depuis la sauvegarde dédiée "pharma_users_backup" (hors ligne, sans réseau).`);
-        return dedicatedUsers.length;
-      }
-    } catch (e) { /* sauvegarde dédiée illisible — se replier sur le backup complet */ }
-
-    // 2. Repli : backup complet (pharmacies dont le volume de données reste
-    // sous la limite de 4 Mo — voir autoBackupToStorage).
-    const backupKeys = Object.keys(localStorage)
-      .filter(k => k.startsWith('pharma_auto_backup_'))
-      .sort().reverse();
-    for (const key of backupKeys) {
-      try {
-        const backup = JSON.parse(localStorage.getItem(key) || 'null');
-        const users = backup && backup.data && backup.data.users;
-        if (Array.isArray(users) && users.length > 0) {
-          for (const u of users) {
-            await dbPut('users', u);
-          }
-          console.warn(`[Recovery] ${users.length} utilisateur(s) restauré(s) depuis la sauvegarde locale "${key}" (hors ligne, sans réseau).`);
-          return users.length;
-        }
-      } catch (e) { /* sauvegarde illisible — essayer la suivante */ }
+// Lire une image cohérente. Une transaction avortée ne signifie jamais « base vide ».
+async function readSnapshot(names) {
+  const database = db || await initDB();
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(names, 'readonly');
+    const result = {};
+    tx.onabort = () => reject(tx.error || new Error('Lecture locale interrompue.'));
+    tx.oncomplete = () => resolve(result);
+    for (const name of names) {
+      const req = tx.objectStore(name).getAll();
+      req.onsuccess = () => { result[name] = req.result; };
     }
-    return 0;
-  } catch (e) {
-    console.warn('[Recovery] Échec de la récupération locale:', e?.message || e);
-    return 0;
+  });
+}
+
+function settingsProject(settings) {
+  return String(settings.find(s => s.key === 'supabase_url')?.value || '').trim().replace(/\/+$/, '');
+}
+
+function accountScope(settings) {
+  const name = String(settings.find(s => s.key === 'pharmacy_name')?.value || '').trim();
+  return settingsProject(settings) || (name && 'local/' + name);
+}
+
+function saveLoginBackup({ users, settings }) {
+  const scope = accountScope(settings);
+  if (!scope || !users.length) return;
+  try {
+    localStorage.setItem('pharma_users_backup', JSON.stringify({ scope, users, savedAt: Date.now() }));
+  } catch (_) { console.warn('[Backup] Copie locale des comptes impossible.'); }
+}
+
+// Ajout uniquement quand la source et la pharmacie correspondent encore.
+// Aucun droit global temporaire, aucune écriture de mot de passe vers le cloud.
+function restoreAccounts(scope, rows, emptyOnly) {
+  if (!scope || !rows.length) return 0;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(['users', 'settings', 'syncQueue'], 'readwrite', { durability: 'strict' });
+    const users = tx.objectStore('users');
+    const settings = tx.objectStore('settings').getAll();
+    const current = users.getAll();
+    const queue = tx.objectStore('syncQueue').index('status').getAll('pending');
+    let count = 0;
+    tx.onabort = () => reject(tx.error || new Error('Récupération des comptes interrompue.'));
+    tx.oncomplete = () => { _invalidateCache('users'); resolve(count); };
+    queue.onsuccess = () => {
+      if (accountScope(settings.result) !== scope || (emptyOnly && current.result.length)) return;
+      for (const row of rows) {
+        if (!row?.id || !row.username || !row.role || row.password == null ||
+            queue.result.some(t => t.type === 'delete' && t.storeName === 'users' && t.recordId === row.id) ||
+            current.result.some(u => u.id === row.id || String(u.username).toLowerCase() === String(row.username).toLowerCase())) continue;
+        users.add({ ...row, password: String(row.password), _updatedAt: row._updatedAt ?? row.updatedAt,
+          _synced: emptyOnly ? row._synced !== false : true });
+        count++;
+      }
+    };
+  });
+}
+
+async function _recoverUsersFromLocalBackup() {
+  const { users, settings } = await readSnapshot(['users', 'settings']);
+  if (users.length) return 0;
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem('pharma_users_backup')); } catch (_) { return 0; }
+  const scope = accountScope(settings);
+  if (!scope || saved?.scope !== scope || !Array.isArray(saved.users)) return 0;
+  return restoreAccounts(scope, saved.users, true);
+}
+
+async function loginUsers(username) {
+  let state;
+  try {
+    state = await readSnapshot(['users', 'settings']);
+  } catch (error) {
+    if (error.name !== 'InvalidStateError') throw error;
+    db = null;
+    state = await readSnapshot(['users', 'settings']);
   }
+  const scope = accountScope(state.settings);
+  const matches = row => String(row.username || '').trim().toLowerCase() === username;
+  let authoritative = false;
+  if (!state.users.some(matches) && navigator.onLine && scope && !scope.startsWith('local/')) {
+    // Ne pas attendre les produits et l'historique au démarrage du poste.
+    let timer, reply;
+    try {
+      const query = async () => {
+        const sb = await getSupabaseClient();
+        if (!sb) return;
+        await _checkSyncAccess(sb);
+        const pattern = username.replace(/[\\%_]/g, '\\$&');
+        return _withTimeout(sb.from('app_users').select('*').ilike('username', pattern).limit(2), 5000);
+      };
+      reply = await Promise.race([query(), new Promise(resolve => { timer = setTimeout(resolve, 6500); })]);
+    } catch (_) { /* connexion intermittente */ } finally { clearTimeout(timer); }
+    if (!reply?.error && Array.isArray(reply?.data)) {
+      authoritative = true;
+      if (reply.data.length === 1 && matches(reply.data[0])) await restoreAccounts(scope, reply.data, false);
+    }
+  }
+  if (!authoritative && !state.users.length) await _recoverUsersFromLocalBackup();
+  if (!state.users.some(matches)) state = await readSnapshot(['users', 'settings']);
+  if (state.users.some(matches)) saveLoginBackup(state);
+  return state.users;
 }
 
 /**
  * RESTAURATION SÉCURISÉE "ZERO LOSS"
  * Procédure : Backup de secours auto -> Backup localStorage -> Wipe -> Restore -> Audit
  */
+function validateBackupQueue(data, names) {
+  const pending = (data.syncQueue || []).filter(op => op.status === 'stock_pending');
+  const keys = new Set(), ids = new Set(), expected = new Map();
+  const scope = settingsProject(data.settings || []);
+  for (const {id, operation, project} of pending) {
+    if (!/^stock:\d{16}$/.test(id) || !/^[a-f0-9]{32}$/.test(operation?.id) ||
+        keys.has(id) || ids.has(operation.id) || (project || '') !== scope ||
+        !Array.isArray(operation.changes) || !operation.changes.length) {
+      throw new Error('File de stock invalide, dupliquée ou liée à une autre pharmacie.');
+    }
+    keys.add(id);
+    ids.add(operation.id);
+    for (const {table,row} of operation.changes) {
+      if (!names.includes(table) || row?.id == null) throw new Error('Pièce en attente absente de la sauvegarde.');
+      const ref = table + ':' + row.id;
+      const current = expected.get(ref);
+      if (!current || id > current.key) expected.set(ref,{key:id, op:operation.id, row});
+    }
+  }
+  for (const name of names) {
+    for (const row of data[name]) {
+      if (!row._stockOp) continue;
+      const ref = name + ':' + row.id;
+      const latest = expected.get(ref);
+      if (!latest || row._stockOp !== latest.op || row.productId !== latest.row.productId ||
+          row.quantity !== latest.row.quantity) {
+        throw new Error('Opération en attente absente ou incohérente dans la sauvegarde.');
+      }
+      expected.delete(ref);
+    }
+  }
+  if (expected.size) throw new Error('La sauvegarde ne contient pas toutes les pièces des opérations en attente.');
+  return pending;
+}
+
+// Un horodatage supérieur ne suffit pas à remplacer un solde existant.
+// Les mouvements doivent relier les deux soldes, sans cycle ni changement de produit.
+function explainsRestoredBalance(local, replacement, movements) {
+  if (local.quantity === replacement.quantity) return true;
+  let head = replacement.lastMovementId;
+  let quantity = replacement.quantity;
+  const seen = new Set();
+  while (head != null && head !== local.lastMovementId) {
+    const move = movements.get(head);
+    if (!move || seen.has(head) || move.productId !== local.productId ||
+        !Number.isSafeInteger(move.stockBefore) || move.stockBefore < 0 ||
+        !Number.isSafeInteger(move.quantity) || move.stockAfter !== quantity ||
+        quantity < 0 || move.stockBefore + move.quantity !== quantity) return false;
+    seen.add(head);
+    quantity = move.stockBefore;
+    head = move.previousMovementId;
+  }
+  return seen.size > 0 && quantity === local.quantity && (head ?? null) === (local.lastMovementId ?? null);
+}
+
 async function restoreFromBackup(backupData) {
+  if (_restoreInProgress || _syncInProgress || _isPulling) {
+    throw new Error('Restauration ou synchronisation en cours. Réessayez après sa fin.');
+  }
+  _restoreInProgress = true;
   try {
-    _restoreInProgress = true;
-    // 1. PHASE DE PRÉSERVATION (Auto-download de l'état actuel)
-    console.log('[Restore] 🛡️ Phase 1 : Sauvegarde de secours automatique...');
-    await doBackup();
-
-    // 2. PHASE D'URGENCE (Copie en localStorage)
-    console.log('[Restore] 🛡️ Phase 2 : Copie d\'urgence en localStorage...');
-    const emergencyBackup = await autoBackupToStorage();
-    if (emergencyBackup) {
-      localStorage.setItem('pharma_emergency_restore', JSON.stringify(emergencyBackup));
-    }
-
-    // 3. PHASE DE VALIDATION DU FICHIER
-    console.log('[Restore] 🛡️ Phase 3 : Validation du fichier...');
-    if (!backupData || typeof backupData !== 'object') throw new Error('Données de sauvegarde invalides');
-
-    // Support des deux formats (ancien _exportDate et nouveau exportedAt)
-    const isPharmaBackup = backupData.data || backupData.products;
-    if (!isPharmaBackup) throw new Error('Ce fichier ne semble pas être une sauvegarde OrdiveX valide.');
-
-    // 4. PHASE DE NETTOYAGE (Wipe)
-    console.log('[Restore] 🛡️ Phase 4 : Nettoyage de la base de données locale...');
-    const storesToClear = [
-      'products', 'lots', 'stock', 'movements', 'suppliers', 'purchaseOrders',
-      'sales', 'saleItems', 'patients', 'prescriptions', 'alerts',
-      'cashRegister', 'auditLog', 'settings', 'returns', 'prep_transfers',
-      'inventories', 'inventoryAdjustments'
-    ];
-
-    const db = await initDB();
-    for (const storeName of storesToClear) {
-      await new Promise((resolve, reject) => {
-        const transaction = db.transaction([storeName], 'readwrite', { durability: 'strict' });
-        const store = transaction.objectStore(storeName);
-        const request = store.clear();
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
-      });
-    }
-
-    // 5. PHASE D'INJECTION
-    console.log('[Restore] 🛡️ Phase 5 : Injection des nouvelles données...');
-    const dataToImport = backupData.data || backupData; // Gère les deux structures de backup possible
-
-    for (const storeName of storesToClear) {
-      const items = dataToImport[storeName];
-      if (items && Array.isArray(items) && items.length > 0) {
-        // Marquer chaque item comme non-synchronisé pour le push Supabase
-        const markedItems = items.map(item => ({
-          ...item,
-          _synced: false,
-          _updatedAt: item._updatedAt || Date.now()
-        }));
-        // Découpage en lots (chunks) de 10 000 pour éviter de bloquer l'interface
-        const chunkSize = 10000;
-        for (let i = 0; i < markedItems.length; i += chunkSize) {
-          const chunk = markedItems.slice(i, i + chunkSize);
-          await dbBulkPut(storeName, chunk);
-        }
+    if (!backupData || typeof backupData !== 'object') throw new Error('Données de sauvegarde invalides.');
+    const data = backupData.data || backupData;
+    const required = ['products','lots','stock','movements'];
+    if (!required.every(name => Array.isArray(data[name]))) throw new Error('Sauvegarde de stock incomplète.');
+    if (backupData.format === 'ordivex-sha256-v1' || Object.hasOwn(backupData,'checksum')) {
+      if (!globalThis.crypto?.subtle) throw new Error('Utilisez une connexion HTTPS pour vérifier cette sauvegarde.');
+      if (backupData.format !== 'ordivex-sha256-v1' || backupData.checksum !== await backupFingerprint(data)) {
+        throw new Error('Empreinte incorrecte. La sauvegarde a été modifiée ou le fichier est incomplet.');
       }
     }
+    const names = [...required, 'suppliers', 'purchaseOrders', 'sales', 'saleItems', 'patients',
+      'prescriptions', 'alerts', 'cashRegister', 'auditLog', 'settings', 'returns', 'prep_transfers',
+      'invoices', 'inventories', 'inventoryAdjustments'].filter(name => Array.isArray(data[name]));
+    const operations = validateBackupQueue(data, names);
+    const protectedStores = [...required, 'sales','saleItems','returns','invoices','purchaseOrders',
+      'cashRegister','inventories','inventoryAdjustments'].filter(name => names.includes(name));
+    const movements = new Map(data.movements.map(row => [row.id,row]));
+    const database = db || await initDB();
+    // Sauvegarde de secours distincte. Ne jamais écraser la dernière copie
+    // automatique par l'état vide du poste en cours de récupération.
+    const emergencyBackup = await buildBackup();
+    const scope = accountScope(emergencyBackup.data.settings);
+    const attachingProject = !scope && !!settingsProject(data.settings || []);
+    if (scope && scope !== accountScope(data.settings || [])) {
+      throw new Error('Cette sauvegarde ne correspond pas à la pharmacie du poste.');
+    }
+    await localSnapshot('emergency/' + scope, emergencyBackup);
+    if (!await downloadBackup(emergencyBackup)) throw new Error('Sauvegarde de sécurité impossible. Restauration annulée.');
+    // L'effacement, la vérification et la réinsertion réussissent ensemble.
+    await new Promise((resolve, reject) => {
+      const tx = database.transaction([...new Set([...names, 'settings', 'syncQueue'])], 'readwrite', { durability: 'strict' });
+      let error;
+      tx.oncomplete = resolve;
+      tx.onabort = () => reject(error || tx.error || new Error('Restauration interrompue.'));
+      // Une autre fenêtre peut avoir configuré le poste pendant le téléchargement
+      // de secours. Recontrôler sous le même verrou que le stock et la file.
+      const currentSettings = tx.objectStore('settings').getAll();
+      currentSettings.onsuccess = () => {
+        if (accountScope(currentSettings.result) !== scope) {
+          error = new Error('La pharmacie de cette caisse a changé. Restauration annulée.');
+          tx.abort();
+        }
+      };
+      const queue = tx.objectStore('syncQueue');
+      const queued = queue.index('status').getAll('stock_pending');
+      queued.onsuccess = () => {
+        const identity = op => JSON.stringify([op.project || '', op.operation]);
+        const incoming = new Map(operations.map(op => [op.id, identity(op)]));
+        if (queued.result.some(op => incoming.get(op.id) !== identity(op))) {
+          error = new Error('Des opérations locales en attente seraient perdues ou réaffectées.');
+          tx.abort();
+          return;
+        }
+        for (const op of operations) queue.put(op);
+      };
+      let remaining = protectedStores.length;
+      for (const name of protectedStores) {
+        const request = tx.objectStore(name).getAll();
+        request.onsuccess = () => {
+          try {
+            if (attachingProject && request.result.length) {
+              throw new Error('Cette caisse contient des données sans projet associé. Restaurez le projet sur un profil vide.');
+            }
+            const incoming = name === 'movements' ? movements : new Map(data[name].map(row => [row.id,row]));
+            if (incoming.size !== data[name].length) throw new Error('Identifiant en double dans la sauvegarde.');
+            for (const local of request.result) {
+              const replacement = incoming.get(local.id);
+              if (!replacement || StockLedger.version(local) > StockLedger.version(replacement) ||
+                  local.productId !== replacement.productId ||
+                  local.saleId !== replacement.saleId ||
+                  (StockLedger.version(local) === StockLedger.version(replacement) && local.quantity !== replacement.quantity) ||
+                  (name === 'stock' && !explainsRestoredBalance(local,replacement,movements))) {
+                throw new Error('La sauvegarde remplacerait des données de stock absentes, contradictoires ou plus récentes sur ce poste.');
+              }
+            }
+            if (--remaining) return;
+            for (const table of names) {
+              const target = tx.objectStore(table);
+              target.clear();
+              // Une sauvegarde ancienne du même projet peut contenir une clé expirée.
+              // Conserver la configuration courante quand elle est complète.
+              let items = data[table];
+              if (table === 'settings' && settingsProject(currentSettings.result) &&
+                  currentSettings.result.some(s => s.key === 'supabase_key' && s.value)) {
+                const connection = s => s.key === 'supabase_url' || s.key === 'supabase_key';
+                items = [...items.filter(s => !connection(s)), ...currentSettings.result.filter(connection)];
+              }
+              for (const item of items) target.add({ ...item,
+                _synced: item._stockOp ? false : item._synced !== false,
+                _updatedAt: item._updatedAt || item.updatedAt || Date.now() });
+            }
+          } catch (err) { error = err; tx.abort(); }
+        };
+      }
+    });
+    names.forEach(_invalidateCache);
+    _invalidateCache('syncQueue');
+    localStorage.removeItem('pharma_last_pull_ts');
 
     // 6. PHASE D'AUDIT ET FINALISATION
     console.log('[Restore] ✅ Restauration terminée avec succès.');
@@ -3536,12 +3752,12 @@ async function restoreFromBackup(backupData) {
       version: backupData.version || 'unknown'
     });
 
-    _restoreInProgress = false;
     return { success: true };
   } catch (e) {
-    _restoreInProgress = false;
-    console.error('[Restore] ❌ Erreur critique lors de la restauration:', e);
+    console.error('[Restore] Restauration interrompue', e);
     throw e;
+  } finally {
+    _restoreInProgress = false;
   }
 }
 
@@ -3630,7 +3846,7 @@ async function checkStorageHealth() {
   }
 }
 
-const _DBExports = { initDB, dbAdd, dbPut, dbBulkPut, dbTransactionBulk, dbGet, dbGetAll, dbGetRecent, dbGetByKey, dbSearchProducts, dbCountProducts, dbDelete, dbCount, dbStockValue, writeAudit, seedDemoData, syncToSupabase, pullFromSupabase, _internalSyncToSupabase, _internalPullFromSupabase, resetSupabaseClient, forceSyncAll, trackInstallation, getSupabaseClient, STORES, AppState, doBackup, startAutoBackup, startAutoPull, autoBackupToStorage, restoreFromBackup, _recoverUsersFromLocalBackup, _generateSyncSafeId, detectOrphanSales, checkStorageHealth };
+const _DBExports = { initDB, configureSupabase, loginUsers, terminalStatus, readSnapshot, dbAdd, dbPut, dbBulkPut, dbTransactionBulk, dbGet, dbGetAll, dbGetRecent, dbGetByKey, dbSearchProducts, dbCountProducts, dbDelete, dbCount, dbStockValue, writeAudit, seedDemoData, syncToSupabase, pullFromSupabase, _internalSyncToSupabase, _internalPullFromSupabase, resetSupabaseClient, forceSyncAll, trackInstallation, getSupabaseClient, STORES, AppState, doBackup, startAutoBackup, startAutoPull, autoBackupToStorage, restoreFromBackup, _recoverUsersFromLocalBackup, _generateSyncSafeId, detectOrphanSales, checkStorageHealth };
 Object.defineProperty(_DBExports, '_isPulling', { get: () => _isPulling });
 Object.defineProperty(_DBExports, '_isSystemOp', { get: () => _isSystemOp, set: (v) => { _isSystemOp = !!v; } });
 // Lot 6 hardening : expose la dernière erreur IndexedDB classifiée (voir

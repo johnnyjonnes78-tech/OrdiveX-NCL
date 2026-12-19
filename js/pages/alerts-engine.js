@@ -100,15 +100,16 @@ const AlertsEngine = {
   },
 
   async checkStockAlerts() {
-    const [products, stockAll, existingAlerts, allSettings] = await Promise.all([
+    const [products, stockAll, existingAlerts, allSettings, stockLots] = await Promise.all([
       DB.dbGetAll('products'),
       DB.dbGetAll('stock'),
       DB.dbGetAll('alerts'),
-      DB.dbGetAll('settings'),
+      DB.dbGetAll('settings'), DB.dbGetAll('lots'),
     ]);
 
     const stockMap = {};
-    stockAll.forEach(s => { stockMap[s.productId] = s.quantity; });
+    const uncertain = new Set(stockLots.filter(l => StockLedger.physical(l) && l.quantity > 0).map(l => l.productId));
+    stockAll.forEach(s => { if (!s._stockConflict) stockMap[s.productId] = s.quantity; });
 
     // Récupérer le seuil d'alerte global configuré
     const thresholdSetting = (allSettings || []).find(s => s.key === 'min_stock_alert');
@@ -129,6 +130,11 @@ const AlertsEngine = {
     const activeRuptureAlerts = existingAlerts.filter(a => a.status === 'unread' && a.type === 'RUPTURE');
     const activeLowStockAlerts = existingAlerts.filter(a => a.status === 'unread' && a.type === 'LOW_STOCK');
 
+    for (const alert of activeRuptureAlerts) {
+      if (alert.productId > 0 && (stockMap[alert.productId] > 0 || uncertain.has(alert.productId))) {
+        await DB.dbPut('alerts', { ...alert, status: 'read' });
+      }
+    }
     const ruptureSet = new Set(activeRuptureAlerts.map(a => a.productId));
     const lowStockSet = new Set(activeLowStockAlerts.map(a => a.productId));
 
@@ -137,7 +143,8 @@ const AlertsEngine = {
 
     for (const product of products) {
       if (product.status !== 'active') continue;
-      const qty = stockMap[product.id] || 0;
+      const qty = stockMap[product.id];
+      if (qty == null || (qty === 0 && uncertain.has(product.id))) continue;
       const min = product.minStock || defaultThreshold;
 
       if (qty === 0) {
@@ -273,7 +280,7 @@ const AlertsEngine = {
     // traceability.js (groupes "sans lot", onglet Destruction).
     const lotQtyByProduct = {};
     lots.forEach(l => {
-      if (l.status !== 'active' && l.status !== 'blocked') return;
+      if (!StockLedger.physical(l)) return;
       lotQtyByProduct[l.productId] = (lotQtyByProduct[l.productId] || 0) + (l.quantity || 0);
     });
     const stockMap = {};

@@ -9,80 +9,36 @@ const Auth = {
 
   async login(username, password) {
     Auth.lastLoginError = null;
-    let users = await DB.dbGetAll('users');
     const uInput = String(username || '').trim().toLowerCase();
     const pInput = String(password || '').trim();
-
-    // Garde-fou : aucun utilisateur en local == quasi certainement un problème de
-    // synchronisation sur CE poste (mauvaise config Supabase, réseau, pull jamais
-    // terminé proprement) et non un mauvais mot de passe. On tente une resynchro
-    // ciblée et immédiate avant d'abandonner, plutôt que d'afficher un message
-    // "identifiant incorrect" trompeur sur un poste dont la base locale est vide.
-    if (users.length === 0) {
-      // Fiabilisation (signalé par l'utilisateur) : une coupure de courant
-      // brutale peut corrompre IndexedDB et vider la table "users" locale.
-      // Avant d'exiger une resynchronisation RÉSEAU (qui échoue si la box/le
-      // routeur n'est pas non plus encore revenu après la coupure), on
-      // essaie d'abord une récupération 100% locale depuis la sauvegarde
-      // automatique (localStorage, un stockage distinct — voir
-      // autoBackupToStorage/_recoverUsersFromLocalBackup dans db.js).
-      console.warn('[Auth] Aucun utilisateur en base locale — tentative de récupération locale avant réseau...');
-      try {
-        if (typeof DB._recoverUsersFromLocalBackup === 'function') {
-          await DB._recoverUsersFromLocalBackup();
-        }
-      } catch (e) {
-        console.warn('[Auth] Récupération locale impossible:', e?.message || e);
-      }
-      users = await DB.dbGetAll('users');
-    }
-    if (users.length === 0) {
-      console.warn('[Auth] Toujours aucun utilisateur après récupération locale — tentative de resynchronisation réseau avant échec du login...');
-      try {
-        if (typeof DB._internalPullFromSupabase === 'function') {
-          await DB._internalPullFromSupabase(true);
-        }
-      } catch (e) {
-        console.warn('[Auth] Resynchronisation impossible avant login:', e?.message || e);
-      }
-      users = await DB.dbGetAll('users');
-      if (users.length === 0) {
-        console.error('[Auth] Toujours aucun utilisateur après resynchronisation. Vérifier la configuration Supabase de ce poste (Paramètres > Synchronisation) et la connexion réseau.');
-        Auth.lastLoginError = 'no_local_users';
-        return null;
-      }
-    }
-
-    console.log('[Auth] Attempting login for:', uInput);
-    console.log('[Auth] Users in database:', users.map(u => ({
-      username: u.username,
-      pwd_len: String(u.password).length,
-      active: u.active
-    })));
-
-    const dbUserRecord = users.find(u => String(u.username || '').trim().toLowerCase() === uInput);
-    const user = users.find(u => {
-      const dbUser = String(u.username || '').trim().toLowerCase();
-      const dbPass = String(u.password || '').trim();
-      return (dbUser === uInput && dbPass === pInput);
-    });
-
-    if (!user) {
-      if (!dbUserRecord) {
-        console.warn('[Auth] Login failed: identifiant introuvable en local (' + uInput + ').');
-      } else {
-        console.warn('[Auth] Login failed: mot de passe incorrect pour', uInput);
-      }
+    if (!uInput || !pInput) {
       Auth.lastLoginError = 'invalid_credentials';
       return null;
     }
-    if (!user.active) {
+    let users;
+    try {
+      users = await DB.loginUsers(uInput);
+    } catch (error) {
+      console.warn('[Auth] Lecture locale impossible', error.name);
+      Auth.lastLoginError = 'local_storage';
+      return null;
+    }
+    const matches = users.filter(u => String(u.username || '').trim().toLowerCase() === uInput);
+    const user = matches.length === 1 ? matches[0] : null;
+    if (!user || String(user.password ?? '').trim() !== pInput) {
+      Auth.lastLoginError = users.length ? 'invalid_credentials' : 'no_local_users';
+      return null;
+    }
+    if (![true, 1, 'true'].includes(user.active)) {
       console.warn('[Auth] Login failed: Account is inactive.');
       Auth.lastLoginError = 'inactive';
       return null;
     }
     const session = { id: 'session_' + Date.now(), userId: user.id, username: user.username, role: user.role, name: user.name, loginTime: Date.now() };
-    await DB.dbPut('sessions', session);
+    if (!await DB.dbPut('sessions', session)) {
+      Auth.lastLoginError = 'local_storage';
+      return null;
+    }
     DB.AppState.currentUser = { ...user, sessionId: session.id };
     await DB.writeAudit('LOGIN', 'session', session.id, { username }, user.id);
     // Charger les permissions dynamiques pour ce rôle

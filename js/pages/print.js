@@ -337,18 +337,20 @@ const PrintEngine = {
     // et le listait dans l'inventaire complet / ruptures / stocks bas.
     const products = productsAll.filter(p => p.status !== 'inactive');
 
-    const stockMap = {};
-    stockAll.forEach(s => { stockMap[s.productId] = s.quantity; });
-
-    // Pré-calculer la date d'expiration la plus proche par produit
-    const expiryMap = {};
+    const describe = StockLedger.stockIndex(stockAll, lots);
+    const stockMap = {}, expiryMap = {};
+    const ruptureIds = new Set();
+    const stockLabels = new Map();
     const now = new Date();
     const in90Days = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000);
-    lots.filter(l => l.status === 'active').forEach(l => {
-      if (!expiryMap[l.productId] || new Date(l.expiryDate) < new Date(expiryMap[l.productId])) {
-        expiryMap[l.productId] = l.expiryDate;
-      }
-    });
+    for (const p of products) {
+      const info = describe(p);
+      stockMap[p.id] = info.currentStock;
+      expiryMap[p.id] = info.nextLotExpiry || (info.currentStock > 0 && StockLedger.expiryDay(p.expiryDate));
+      if (info.matchesRupture) ruptureIds.add(p.id);
+      if (info.uninitialized) stockLabels.set(p.id, 'Sans stock initial');
+      if (info.stockMismatch) stockLabels.set(p.id, 'À vérifier');
+    }
 
     // Totaux globaux
     const totalValAchat = products.reduce((a, p) => a + (stockMap[p.id] || 0) * (p.purchasePrice || 0), 0);
@@ -361,9 +363,9 @@ const PrintEngine = {
     const LIMIT = 2000;
 
     if (mode === 'ruptures') {
-      filtered = products.filter(p => (stockMap[p.id] || 0) === 0);
+      filtered = products.filter(p => ruptureIds.has(p.id));
       reportTitle = 'RAPPORT DES RUPTURES DE STOCK';
-      reportSubtitle = filtered.length + ' produit(s) en rupture totale';
+      reportSubtitle = filtered.length + ' produit(s) en rupture ou sans stock initial';
     } else if (mode === 'low') {
       filtered = products.filter(p => { const q = stockMap[p.id] || 0; return q > 0 && q <= (p.minStock || 0); });
       reportTitle = 'RAPPORT DES STOCKS BAS';
@@ -435,14 +437,14 @@ const PrintEngine = {
         const exp = expiryMap[p.id];
         const isExp = exp && new Date(exp) <= in90Days;
         let cls = '';
-        if (qty === 0) cls = 'row-zero';
-        else if (qty <= (p.minStock || 0)) cls = 'row-low';
+        if (ruptureIds.has(p.id)) cls = 'row-zero';
+        else if (qty > 0 && qty <= (p.minStock || 0)) cls = 'row-low';
         else if (isExp) cls = 'row-expiring';
         rows += '<tr' + (cls ? ' class="' + cls + '"' : '') + '>'
           + '<td>' + (s + i + 1) + '</td>'
           + '<td><strong>' + p.name + '</strong>' + (p.dci ? '<br><small>' + p.dci + '</small>' : '') + '</td>'
           + '<td>' + (p.category || '') + '</td>'
-          + '<td class="text-center">' + qty + '</td>'
+          + '<td class="text-center">' + (stockLabels.get(p.id) ?? qty) + '</td>'
           + '<td>' + UI.formatCurrency(qty * (p.purchasePrice || 0)) + '</td>'
           + '<td>' + UI.formatCurrency(qty * (p.salePrice || 0)) + '</td>'
           + '<td>' + (exp ? UI.formatDate(exp) : '') + '</td></tr>';

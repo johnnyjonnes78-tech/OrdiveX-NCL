@@ -491,7 +491,7 @@ function addInvoiceItem(itemData = null) {
       if (salePriceEl) salePriceEl.value = itemData.salePrice || 0;
       if (tvaPctEl) tvaPctEl.value = typeof itemData.tvaPct !== 'undefined' ? itemData.tvaPct : 0;
       if (lotEl) lotEl.value = itemData.lotNumber || '';
-      if (expEl) expEl.value = itemData.expiryDate || '';
+      if (expEl) expEl.value = StockLedger.expiryDay(itemData.expiryDate);
       updateInvoiceTotal();
     }, 50);
   } else {
@@ -507,6 +507,12 @@ function invoiceProductSearch(idx) {
   const dropdown = document.getElementById(`inv-dropdown-${idx}`);
   if (!input || !dropdown) return;
 
+  // Une recherche libre ne doit plus rester liée au médicament précédent.
+  const selected = document.getElementById('inv-prod-' + idx);
+  if (selected?.value && input.value !== selected.dataset.name) {
+    selected.dataset.previousId = selected.value;
+    selected.value = '';
+  }
   const q = input.value.trim().toLowerCase();
   if (q.length < 2) { dropdown.style.display = 'none'; return; }
 
@@ -544,24 +550,19 @@ async function selectInvoiceProduct(idx, productId) {
   const salePriceInput = document.getElementById(`inv-sale-price-${idx}`);
   const lotInput = document.getElementById(`inv-lot-${idx}`);
   const expInput = document.getElementById(`inv-exp-${idx}`);
-
+  const previousId = hidden?.value || hidden?.dataset.previousId;
+  const changingProduct = previousId && Number(previousId) !== productId;
   if (input) input.value = prod.name;
   if (hidden) { hidden.value = prod.id; hidden.dataset.name = prod.name; }
-  if (priceInput) priceInput.value = prod.purchasePrice || '';
+  if (priceInput && (changingProduct || !priceInput.value)) priceInput.value = prod.purchasePrice || '';
   if (salePriceInput) salePriceInput.value = prod.salePrice || '';
-  
-  try {
-    const lots = await DB.dbGetAll('lots');
-    const activeLots = lots.filter(l => l.productId === prod.id && l.status === 'active' && l.lotNumber && l.expiryDate);
-    if (activeLots.length > 0) {
-      activeLots.sort((a,b) => new Date(b.receiptDate || 0) - new Date(a.receiptDate || 0));
-      const recentLot = activeLots[0];
-      if (lotInput) lotInput.value = recentLot.lotNumber;
-      if (expInput) expInput.value = recentLot.expiryDate;
-    } else {
-      if (expInput && prod.expiryDate) expInput.value = prod.expiryDate;
-    }
-  } catch(e) {}
+
+  if (changingProduct) {
+    if (lotInput) lotInput.value = '';
+    if (expInput) expInput.value = '';
+  }
+  if (hidden) delete hidden.dataset.previousId;
+  document.getElementById('inv-create-prod-' + idx)?.remove();
 
   if (dropdown) dropdown.style.display = 'none';
   updateInvoiceTotal();
@@ -625,6 +626,21 @@ function updateInvoiceTotal() {
   return total;
 }
 
+async function postInvoice(invoice, previous) {
+  if (!invoice.items?.length) throw new Error('Facture sans article.');
+  return StockLedger.commit(invoice.items.map(i => i.productId), ctx => {
+    if (previous) {
+      const current = ctx.get('invoices', invoice.id);
+      if (current.status !== 'draft' || StockLedger.version(current) !== StockLedger.version(previous)) throw StockLedger.conflict();
+      ctx.put('invoices', { ...current, ...invoice });
+    } else ctx.add('invoices', invoice);
+    if (invoice.status === 'validated') {
+      for (const item of invoice.items) StockLedger.purchase(ctx, item, invoice);
+    }
+    return invoice.id;
+  }, { stores: ['invoices'], records: previous ? [['invoices', invoice.id]] : [] });
+}
+
 async function submitInvoice(status, btn) {
   const guardKey = 'submit-invoice-' + (window._editingInvoiceId || 'new');
   return ActionGuard.run(guardKey, () => _submitInvoiceImpl(status), btn, 'Enregistrement...');
@@ -656,7 +672,8 @@ async function _submitInvoiceImpl(status) {
   document.querySelectorAll('.rx-item-row[id^="inv-item-"]').forEach(row => {
     const idx = row.id.replace('inv-item-', '');
     const hidden = document.getElementById(`inv-prod-${idx}`);
-    const qty = parseInt(document.getElementById(`inv-qty-${idx}`)?.value || 0);
+    const qty = Number(document.getElementById('inv-qty-' + idx)?.value || 0);
+    if (!Number.isSafeInteger(qty) || qty < 0) validationError = 'Quantité entière requise.';
     const price = parseFloat(document.getElementById(`inv-price-${idx}`)?.value || 0);
     const salePrice = parseFloat(document.getElementById(`inv-sale-price-${idx}`)?.value || 0);
     const lotNumber = document.getElementById(`inv-lot-${idx}`)?.value?.trim();
@@ -744,165 +761,14 @@ async function _submitInvoiceImpl(status) {
   const isEdit = typeof window._editingInvoiceId !== 'undefined' && window._editingInvoiceId !== null;
 
   try {
-    if (status === 'validated') {
-      // Revérifier l'état actuel depuis la base — empêche de valider deux
-      // fois la même facture (double-clic, ou réouverture d'un formulaire
-      // obsolète) et donc de doubler l'entrée en stock qui en découle.
-      if (isEdit) {
-        const freshInvoice = await DB.dbGet('invoices', window._editingInvoiceId);
-        if (freshInvoice && freshInvoice.status === 'validated') {
-          UI.toast('Cette facture a déjà été validée — le stock a déjà été mis à jour.', 'warning');
-          return;
-        }
-      }
-
-      const confirm = await UI.confirm(`Confirmer la validation de la facture ?\n\nCela va générer les entrées en stock (Lots et Mouvements) de manière définitive.`);
-      if (!confirm) return;
-
-      let invoiceId;
-      if (isEdit) {
-        invoiceId = window._editingInvoiceId;
-        await DB.dbPut('invoices', { ...invoiceData, id: invoiceId });
-        await DB.writeAudit('EDIT_INVOICE_VALIDATED', 'invoices', invoiceId, { invoiceNumber: formData.invoiceNumber });
-      } else {
-        invoiceId = await DB.dbAdd('invoices', invoiceData);
-      }
-
-      // Process stock entry — lots/stock/mouvements regroupés dans UNE SEULE
-      // transaction IndexedDB (tout s'applique ou rien), pour éviter un
-      // stock incohérent en cas de plantage/fermeture en cours de traitement.
-      const stockAll = await DB.dbGetAll('stock');
-      const stockByProduct = new Map(stockAll.map(s => [s.productId, s]));
-      const stockOpByProduct = new Map();
-      const txOps = [];
-
-      for (const item of items) {
-        txOps.push({
-          store: 'lots',
-          type: 'add',
-          data: {
-            productId: item.productId,
-            lotNumber: item.lotNumber,
-            expiryDate: item.expiryDate,
-            quantity: item.quantity,
-            initialQuantity: item.quantity,
-            supplierId: supplierId,
-            receiptDate: formData.date,
-            status: 'active',
-            invoiceId: invoiceId,
-            invoiceRef: formData.invoiceNumber,
-            // Coût réellement payé pour CE lot précis — plus jamais écrasé
-            // rétroactivement par une facture ultérieure sur le même produit.
-            purchasePrice: item.unitPrice || 0,
-            salePrice: item.salePrice || undefined,
-          }
-        });
-
-        let stockOp = stockOpByProduct.get(item.productId);
-        if (stockOp) {
-          stockOp.data.quantity += item.quantity;
-        } else {
-          const existing = stockByProduct.get(item.productId);
-          stockOp = existing
-            ? { store: 'stock', type: 'put', data: { ...existing, quantity: (existing.quantity || 0) + item.quantity, lastUpdated: Date.now() } }
-            : { store: 'stock', type: 'add', data: { productId: item.productId, quantity: item.quantity, reservedQuantity: 0, lastUpdated: Date.now() } };
-          stockOpByProduct.set(item.productId, stockOp);
-          txOps.push(stockOp);
-        }
-
-        txOps.push({
-          store: 'movements',
-          type: 'add',
-          data: {
-            id: await DB._generateSyncSafeId(),
-            productId: item.productId,
-            type: 'ENTRY',
-            subType: 'PURCHASE',
-            quantity: item.quantity,
-            lotNumber: item.lotNumber,
-            date: formData.date,
-            userId: DB.AppState.currentUser?.id,
-            note: `Facture N° ${formData.invoiceNumber}`,
-            reference: formData.invoiceNumber,
-            invoiceRef: formData.invoiceNumber
-          }
-        });
-      }
-
-      if (txOps.length > 0) {
-        try {
-          await DB.dbTransactionBulk(txOps);
-        } catch (txErr) {
-          console.error('[Invoice] Échec de la transaction stock:', txErr);
-          UI.toast('Erreur lors de la mise à jour du stock — aucune donnée n\'a été modifiée. Réessayez.', 'error', 6000);
-          return;
-        }
-      }
-
-      // Cascade prix/date catalogue produits — best-effort, non bloquant
-      for (const item of items) {
-        try {
-          const productsAll = await DB.dbGetAll('products');
-          const existingProd = productsAll.find(p => Number(p.id) === Number(item.productId));
-          if (existingProd) {
-            let updatedProd = false;
-            if (item.unitPrice && existingProd.purchasePrice !== item.unitPrice) {
-              existingProd.purchasePrice = item.unitPrice;
-              updatedProd = true;
-            }
-            if (item.salePrice && existingProd.salePrice !== item.salePrice) {
-              existingProd.salePrice = item.salePrice;
-              updatedProd = true;
-            }
-            // Fiabilisation (signalé par l'utilisateur) : voir le commentaire
-            // identique dans validateInvoice() plus bas dans ce fichier — même
-            // correctif, dupliqué ici car ce chemin (validation immédiate depuis
-            // le formulaire) répète la même logique que validateInvoice().
-            const expiryChangedForLots = item.expiryDate && existingProd.expiryDate !== item.expiryDate;
-            if (expiryChangedForLots) {
-              existingProd.expiryDate = item.expiryDate;
-              updatedProd = true;
-            }
-            if (updatedProd) {
-              existingProd.updatedAt = Date.now();
-              await DB.dbPut('products', existingProd);
-              window._invoicesProducts = null; // force reload next time
-
-              // Ne reste ici que la propagation de la date de péremption — le
-              // purchasePrice/salePrice de chaque lot reste celui réellement payé
-              // à sa réception, jamais écrasé par le prix d'une facture ULTÉRIEURE
-              // sur le même produit (faussait Valeur Stock (Achat) de products.js).
-              if (expiryChangedForLots) {
-                try {
-                  const allLots = await DB.dbGetAll('lots');
-                  const productLots = allLots.filter(l => Number(l.productId) === Number(item.productId) && l.status === 'active');
-                  for (const lot of productLots) {
-                    await DB.dbPut('lots', { ...lot, expiryDate: item.expiryDate, updatedAt: Date.now() });
-                  }
-                } catch (cascadeErr) {
-                  console.warn('[Invoice Sync] Erreur cascade lots:', cascadeErr);
-                }
-              }
-            }
-          }
-        } catch(e) {}
-      }
-
-      await DB.writeAudit('VALIDATE_INVOICE', 'invoices', invoiceId, { invoiceNumber: formData.invoiceNumber, totalAmount });
-      UI.toast(`Facture validée et stocks mis à jour`, 'success');
-      
-    } else {
-      // Draft
-      if (isEdit) {
-        await DB.dbPut('invoices', { ...invoiceData, id: window._editingInvoiceId });
-        await DB.writeAudit('EDIT_INVOICE_DRAFT', 'invoices', window._editingInvoiceId, { invoiceNumber: formData.invoiceNumber });
-        UI.toast(`Brouillon mis à jour`, 'success');
-      } else {
-        const invoiceId = await DB.dbAdd('invoices', invoiceData);
-        await DB.writeAudit('CREATE_INVOICE_DRAFT', 'invoices', invoiceId, { invoiceNumber: formData.invoiceNumber });
-        UI.toast(`Facture enregistrée en brouillon`, 'success');
-      }
-    }
+    const previous = isEdit ? await DB.dbGet('invoices', window._editingInvoiceId) : null;
+    if (isEdit && previous?.status !== 'draft') throw StockLedger.conflict();
+    if (previous) invoiceData.id = previous.id;
+    if (status === 'validated' && !await UI.confirm('Valider la facture et enregistrer les entrées en stock ?')) return;
+    const invoiceId = await postInvoice(invoiceData, previous);
+    const action = status === 'validated' ? 'VALIDATE_INVOICE' : isEdit ? 'EDIT_INVOICE_DRAFT' : 'CREATE_INVOICE_DRAFT';
+    await DB.writeAudit(action, 'invoices', invoiceId, { invoiceNumber: formData.invoiceNumber, totalAmount });
+    UI.toast(status === 'validated' ? 'Facture validée et stocks mis à jour' : 'Brouillon enregistré', 'success');
     
     window._editingInvoiceId = null;
     UI.closeModal();
@@ -933,117 +799,7 @@ async function validateInvoice(invoiceId) {
   if (!confirm) return;
   
   try {
-    invoice.status = 'validated';
-    await DB.dbPut('invoices', invoice);
-    
-    // Process stock entry
-    for (const item of invoice.items) {
-      const lotData = {
-        productId: item.productId,
-        lotNumber: item.lotNumber,
-        expiryDate: item.expiryDate,
-        quantity: item.quantity,
-        initialQuantity: item.quantity,
-        supplierId: invoice.supplierId,
-        receiptDate: invoice.date,
-        status: 'active',
-        invoiceId: invoice.id,
-        invoiceRef: invoice.invoiceNumber,
-        // Coût réellement payé pour CE lot précis — plus jamais écrasé
-        // rétroactivement par une facture ultérieure sur le même produit.
-        purchasePrice: item.unitPrice || 0,
-        salePrice: item.salePrice || undefined,
-      };
-      const lotId = await DB.dbAdd('lots', lotData);
-      
-      let stock = null;
-      try {
-        const stocks = await DB.dbGetAll('stock');
-        stock = stocks.find(s => s.productId === item.productId);
-      } catch(e) {}
-      
-      if (stock) {
-        stock.quantity += item.quantity;
-        stock.lastUpdated = Date.now();
-        await DB.dbPut('stock', stock);
-      } else {
-        await DB.dbAdd('stock', {
-          productId: item.productId,
-          quantity: item.quantity,
-          reservedQuantity: 0,
-          lastUpdated: Date.now()
-        });
-      }
-      
-      try {
-        const productsAll = await DB.dbGetAll('products');
-        const existingProd = productsAll.find(p => Number(p.id) === Number(item.productId));
-        if (existingProd) {
-          let updatedProd = false;
-          if (item.unitPrice && existingProd.purchasePrice !== item.unitPrice) {
-            existingProd.purchasePrice = item.unitPrice;
-            updatedProd = true;
-          }
-          if (item.salePrice && existingProd.salePrice !== item.salePrice) {
-            existingProd.salePrice = item.salePrice;
-            updatedProd = true;
-          }
-          // Fiabilisation (signalé par l'utilisateur) : l'expiryDate ci-dessous
-          // est celle du PRODUIT (son champ d'affichage catalogue, informatif),
-          // jamais celle d'un lot précis — ne pas confondre avec la cascade vers
-          // les lots retirée plus bas pour cette même raison.
-          const expiryChangedForLots = item.expiryDate && existingProd.expiryDate !== item.expiryDate;
-          if (expiryChangedForLots) {
-            existingProd.expiryDate = item.expiryDate;
-            updatedProd = true;
-          }
-          if (updatedProd) {
-            existingProd.updatedAt = Date.now();
-            await DB.dbPut('products', existingProd);
-            window._invoicesProducts = null;
-
-            // Fiabilisation (signalé par l'utilisateur) : cette cascade écrasait
-            // AUTREFOIS le purchasePrice/salePrice de TOUS les lots déjà actifs
-            // du produit avec le prix de CETTE facture — y compris des lots plus
-            // anciens achetés à un prix différent. Un lot doit garder le coût
-            // RÉELLEMENT payé à sa réception (son propre purchasePrice, posé une
-            // fois pour toutes à la création du lot un peu plus haut) ; seul le
-            // prix PAR DÉFAUT du produit (catalogue, prochaine vente) suit le
-            // dernier prix facturé. Cette fausse "synchronisation" faussait la
-            // Valeur Stock (Achat) de products.js, qui multiplie quantité ×
-            // prix produit courant, en appliquant rétroactivement un prix futur
-            // à du stock déjà payé moins cher (ou plus cher). Ne reste ici que
-            // la propagation de la date de péremption, qui n'a pas cette raison
-            // d'être (un lot a sa PROPRE date, fixée à sa création).
-            if (expiryChangedForLots) {
-              try {
-                const allLots = await DB.dbGetAll('lots');
-                const productLots = allLots.filter(l => Number(l.productId) === Number(item.productId) && l.status === 'active');
-                for (const lot of productLots) {
-                  await DB.dbPut('lots', { ...lot, expiryDate: item.expiryDate, updatedAt: Date.now() });
-                }
-              } catch (cascadeErr) {
-                console.warn('[Invoice Sync] Erreur cascade lots:', cascadeErr);
-              }
-            }
-          }
-        }
-      } catch(e) {}
-      
-      await DB.dbAdd('movements', {
-        id: await DB._generateSyncSafeId(),
-        productId: item.productId,
-        type: 'ENTRY',
-        subType: 'PURCHASE',
-        quantity: item.quantity,
-        lotNumber: item.lotNumber,
-        date: invoice.date,
-        userId: DB.AppState.currentUser?.id,
-        note: `Facture N° ${invoice.invoiceNumber}`,
-        reference: invoice.invoiceNumber,
-        invoiceRef: invoice.invoiceNumber
-      });
-    }
+    await postInvoice({ ...invoice, status: 'validated' }, invoice);
     
     await DB.writeAudit('VALIDATE_INVOICE', 'invoices', invoice.id, { invoiceNumber: invoice.invoiceNumber });
     UI.toast(`Facture validée et stocks mis à jour`, 'success');
@@ -1169,7 +925,6 @@ async function importInvoiceCsv(event) {
     if (parsed.error) { UI.toast(parsed.error, 'error', 6000); return; }
 
     const products = window._invoicesProducts || (await DB.dbGetAll('products')).filter(p => p.status !== 'inactive');
-    const lotsAll = await DB.dbGetAll('lots');
     let matchedCount = 0, unresolvedCount = 0;
 
     await showNewInvoiceForm();
@@ -1201,20 +956,15 @@ async function importInvoiceCsv(event) {
 
       if (qtyEl) qtyEl.value = row.quantity;
       if (priceEl) priceEl.value = row.unitPrice || (product ? product.purchasePrice : 0) || '';
+      // Les champs appartiennent à la livraison, même si la fiche reste à créer.
+      if (lotEl) lotEl.value = row.lotNumber || '';
+      if (expEl) expEl.value = row.expiryDate || '';
 
       if (product) {
         matchedCount++;
         if (searchEl) searchEl.value = product.name;
         if (hiddenEl) { hiddenEl.value = product.id; hiddenEl.dataset.name = product.name; }
         if (salePriceEl) salePriceEl.value = product.salePrice || '';
-        const activeLots = lotsAll.filter(l => Number(l.productId) === Number(product.id) && l.status === 'active' && l.lotNumber && l.expiryDate);
-        if (activeLots.length) {
-          activeLots.sort((a, b) => new Date(b.receiptDate || 0) - new Date(a.receiptDate || 0));
-          if (lotEl) lotEl.value = activeLots[0].lotNumber;
-          if (expEl) expEl.value = activeLots[0].expiryDate;
-        } else if (expEl && product.expiryDate) {
-          expEl.value = product.expiryDate;
-        }
       } else {
         unresolvedCount++;
         if (searchEl) searchEl.value = row.name;
@@ -1608,71 +1358,24 @@ async function _unvalidateInvoiceImpl(invoiceId) {
       return;
     }
 
-    // Déduire les articles du stock et désactiver les lots — regroupé dans
-    // UNE SEULE transaction IndexedDB (tout s'applique ou rien), pour éviter
-    // un stock partiellement corrigé en cas de plantage en cours de traitement.
-    const stockAll = await DB.dbGetAll('stock');
-    const stockMap = new Map();
-    stockAll.forEach(s => stockMap.set(s.productId, s));
-
-    const lotsAll = await DB.dbGetAll('lots');
-    const txOps = [];
-
-    for (const item of invoice.items) {
-      // 1. Déduire du stock
-      const se = stockMap.get(item.productId);
-      if (se) {
-        const nq = Math.max(0, se.quantity - item.quantity);
-        txOps.push({ store: 'stock', type: 'put', data: { ...se, quantity: nq } });
-        stockMap.set(item.productId, { ...se, quantity: nq }); // pour cumuler si le même produit apparaît sur 2 lignes
+    if (invoice.paid) throw new Error('Facture déjà payée.');
+    await StockLedger.commit(invoice.items.map(i => i.productId), ctx => {
+      const current = ctx.get('invoices', invoiceId);
+      if (current.status !== 'validated' || current.paid || StockLedger.version(invoice) !== StockLedger.version(current)) {
+        throw StockLedger.conflict();
       }
-
-      // 2. Déduire ou désactiver les lots correspondants
-      // Fiabilisation (signalé par l'utilisateur) : scoper par invoiceId en
-      // plus de productId+lotNumber — ce dernier seul était ambigu dès que
-      // PLUSIEURS factures du même produit avaient un N° de lot vide (champ
-      // devenu facultatif) : on pouvait retrouver et décrémenter le lot d'une
-      // AUTRE facture que celle qu'on annule. invoiceId est posé sur chaque
-      // lot dès sa création (voir validateInvoice/_submitInvoiceImpl plus
-      // haut) et scope le match aux seuls lots créés par CETTE facture.
-      const lot = lotsAll.find(l => l.invoiceId === invoice.id && l.productId === item.productId && l.lotNumber === item.lotNumber);
-      if (lot) {
-        const nq = Math.max(0, lot.quantity - item.quantity);
-        lot.quantity = nq;
-        if (nq === 0) lot.status = 'inactive';
-        txOps.push({ store: 'lots', type: 'put', data: lot });
+      for (const item of current.items) {
+        const linked = ctx.lots(item.productId).filter(l =>
+          l.invoiceId === invoiceId && (l.lotNumber || '') === (item.lotNumber || '') &&
+          l.status === 'active' && (l.expiryDate || '') === (item.expiryDate || ''));
+        if (!linked.length) throw new Error('Annulation impossible. Lot de la facture introuvable.');
+        ctx.withdraw(item.productId, item.quantity, linked, {
+          subType: 'PURCHASE_CANCEL', reference: 'CANCEL-' + current.invoiceNumber, lotNumber: item.lotNumber
+        });
+        for (const lot of linked) if (!lot.quantity) ctx.saveLot(lot, { status: 'inactive' });
       }
-
-      // 3. Enregistrer un mouvement EXIT de correction
-      txOps.push({
-        store: 'movements',
-        type: 'add',
-        data: {
-          id: await DB._generateSyncSafeId(),
-          productId: item.productId,
-          type: 'EXIT',
-          subType: 'PURCHASE_CANCEL',
-          quantity: -item.quantity,
-          date: new Date().toISOString(),
-          userId: DB.AppState.currentUser?.id,
-          reference: `CANCEL-${invoice.invoiceNumber}`,
-          lotNumber: item.lotNumber
-        }
-      });
-    }
-
-    if (txOps.length > 0) {
-      try {
-        await DB.dbTransactionBulk(txOps);
-      } catch (txErr) {
-        console.error('[Invoice] Échec de la transaction stock:', txErr);
-        UI.toast('Erreur lors de la mise à jour du stock — aucune donnée n\'a été modifiée. Réessayez.', 'error', 6000);
-        return;
-      }
-    }
-
-    invoice.status = 'draft';
-    await DB.dbPut('invoices', invoice);
+      ctx.put('invoices', { ...current, status: 'draft' });
+    }, { records: [['invoices', invoiceId]] });
     await DB.writeAudit('UNVALIDATE_INVOICE', 'invoices', invoiceId, { invoiceNumber: invoice.invoiceNumber });
 
     UI.toast('Facture repassée en brouillon et stock mis à jour', 'success');

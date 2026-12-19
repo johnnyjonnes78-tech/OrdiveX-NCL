@@ -470,12 +470,29 @@ async function processReturn(saleId, selectedItems, reason) {
     const refundAmount = selectedItems.reduce((a, i) => a + i.quantity * i.unitPrice, 0);
     const allSaleItems = await DB.dbGetAll('saleItems', 'saleId', saleId);
     const saleItemMap = new Map(allSaleItems.map(si => [si.id, si]));
-    const totalSaleQty = allSaleItems.reduce((a, i) => a + i.quantity, 0);
-    const returnedQty = selectedItems.reduce((a, i) => a + i.quantity, 0);
-    const isFullReturn = (returnedQty >= totalSaleQty);
-
-    // 1. Créer l'enregistrement de retour
-    const returnId = await DB.dbAdd('returns', {
+  const previous = (await DB.dbGetAll('returns')).filter(r => r.saleId === saleId && r.status === 'approved');
+  const already = new Map();
+  for (const r of previous) for (const item of r.items || []) {
+    already.set(item.saleItemId, (already.get(item.saleItemId) || 0) + item.quantity);
+  }
+  const totalSaleQty = allSaleItems.reduce((a, i) => a + i.quantity, 0);
+  const returnedQty = selectedItems.reduce((a, i) => a + i.quantity, 0);
+  const isFullReturn = returnedQty + [...already.values()].reduce((a, n) => a + n, 0) === totalSaleQty;
+  const returnId = StockLedger.id();
+  await StockLedger.commit(selectedItems.map(i => i.productId), ctx => {
+    const current = ctx.get('sales', saleId);
+    if (current.status === 'annulled' || current.returnStatus === 'fully_returned' ||
+        StockLedger.version(current) !== StockLedger.version(sale)) throw StockLedger.conflict();
+    for (const ri of selectedItems) {
+      const item = saleItemMap.get(ri.saleItemId);
+      const offset = already.get(ri.saleItemId) || 0;
+      if (!item || item.productId !== ri.productId || offset + ri.quantity > item.quantity) throw StockLedger.conflict();
+      StockLedger.restock(ctx, item, ri.quantity, offset, {
+        type: 'RETURN', subType: 'CUSTOMER_RETURN', reference: 'RET-' + returnId, note: reason
+      });
+      already.set(item.id, offset + ri.quantity);
+    }
+    ctx.add('returns', { id: returnId,
         saleId,
         saleRef: String(saleId).padStart(6, '0'),
         patientId: sale.patientId || null,
@@ -489,77 +506,19 @@ async function processReturn(saleId, selectedItems, reason) {
         paymentMethod: sale.paymentMethod,
         processedBy: DB.AppState.currentUser?.username || 'Système',
     });
-
-    // 2. Remettre le stock pour chaque article retourné
-    const allLots = await DB.dbGetAll('lots');
-    for (const ri of selectedItems) {
-        const stockArr = await DB.dbGetAll('stock', 'productId', ri.productId);
-        const stockEntry = stockArr[0];
-        if (stockEntry) {
-            await DB.dbPut('stock', {
-                ...stockEntry,
-                quantity: (stockEntry.quantity || 0) + ri.quantity,
-                lastUpdated: Date.now(),
-            });
-        }
-
-        // 2b. Restaurer la quantité dans un lot réel (le lot d'origine si actif,
-        // sinon un lot rayon existant, sinon un nouveau lot en rayon) — sans
-        // cela, le total agrégé ci-dessus augmente mais le produit retourné
-        // n'existe dans aucun lot, donc invisible en rayon ET en réserve au POS.
-        //
-        // Fiabilisation (signalé par l'utilisateur) : priorité à lotId (ventes
-        // depuis ce correctif) avant le repli sur productId+lotNumber (ventes
-        // antérieures) — ce dernier était ambigu dès que plusieurs lots du
-        // même produit partageaient un N° de lot vide (champ facultatif).
-        const originalSaleItem = saleItemMap.get(ri.saleItemId);
-        const originalLotId = originalSaleItem?.lotId;
-        const originalLotNumber = originalSaleItem?.lotNumber;
-        let targetLot = originalLotId
-            ? allLots.find(l => l.id === originalLotId && l.status === 'active')
-            : (originalLotNumber
-                ? allLots.find(l => l.productId === ri.productId && l.lotNumber === originalLotNumber && l.status === 'active')
-                : null);
-        if (!targetLot) {
-            targetLot = allLots.find(l => l.productId === ri.productId && l.status === 'active' && (!l.location || l.location === 'rayon'));
-        }
-        if (targetLot) {
-            targetLot.quantity = (targetLot.quantity || 0) + ri.quantity;
-            await DB.dbPut('lots', targetLot);
-        } else {
-            const newLotId = await DB.dbAdd('lots', {
-                productId: ri.productId,
-                lotNumber: originalLotNumber || ('RETOUR-' + Date.now()),
-                expiryDate: null,
-                quantity: ri.quantity,
-                initialQuantity: ri.quantity,
-                location: 'rayon',
-                status: 'active',
-            });
-            allLots.push({ id: newLotId, productId: ri.productId, lotNumber: originalLotNumber || ('RETOUR-' + Date.now()), quantity: ri.quantity, status: 'active', location: 'rayon' });
-        }
-
-        // 3. Enregistrer le mouvement de stock
-        await DB.dbAdd('movements', {
-            id: await DB._generateSyncSafeId(),
-            productId: ri.productId,
-            type: 'RETURN',
-            subType: 'CUSTOMER_RETURN',
-            quantity: ri.quantity,
-            date: new Date().toISOString(),
-            userId: DB.AppState.currentUser?.id,
-            note: `Retour client — Vente #${String(saleId).padStart(6, '0')} — ${reason}`,
-            reference: `RET-${String(returnId).padStart(5, '0')}`,
-        });
-    }
-
-    // 4. Marquer la vente comme partiellement/totalement retournée
-    await DB.dbPut('sales', {
-        ...sale,
-        returnStatus: isFullReturn ? 'fully_returned' : 'partially_returned',
-        lastReturnId: returnId,
-        lastReturnDate: new Date().toISOString(),
+    ctx.put('sales', { ...current, returnStatus: isFullReturn ? 'fully_returned' : 'partially_returned',
+      lastReturnId: returnId, lastReturnDate: new Date().toISOString() });
+    ctx.add('cashRegister', {
+        type: 'return_out',
+        amount: refundAmount,
+        paymentMethod: sale.paymentMethod,
+        reason: `Remboursement retour — Vente #${String(saleId).padStart(6, '0')}`,
+        date: new Date().toISOString().split('T')[0],
+        timestamp: Date.now(),
+        userId: DB.AppState.currentUser?.id,
+        returnId,
     });
+  }, { records: [['sales', saleId]], stores: ['returns', 'cashRegister'] });
 
     // 5. Audit
     await DB.writeAudit('RETURN_PROCESSED', 'returns', returnId, {
@@ -569,18 +528,6 @@ async function processReturn(saleId, selectedItems, reason) {
         reason,
         isFullReturn,
         processedBy: DB.AppState.currentUser?.username,
-    });
-
-    // 6. Enregistrer le mouvement de caisse (sortie remboursement)
-    await DB.dbAdd('cashRegister', {
-        type: 'return_out',
-        amount: refundAmount,
-        paymentMethod: sale.paymentMethod,
-        reason: `Remboursement retour — Vente #${String(saleId).padStart(6, '0')}`,
-        date: new Date().toISOString().split('T')[0],
-        timestamp: Date.now(),
-        userId: DB.AppState.currentUser?.id,
-        returnId,
     });
 
     UI.toast(`✅ Retour traité — ${UI.formatCurrency(refundAmount)} remboursé`, 'success', 5000);

@@ -13,7 +13,31 @@ let posCart = [];
 window._getPosCartLength = function() { return posCart.length; };
 let posProducts = [];
 let posStock = {};
-let posLots = []; // Loaded for FEFO
+let posLots = [];
+let posUncertain = new Set();
+let posTracked = new Set();
+
+function loadPOSStock(stockAll, allLots) {
+  posLots = allLots.filter(l => l.status === 'active' && (!l.expiryDate || UI.daysUntilExpiry(l.expiryDate) > 0));
+  posStock = {};
+  posUncertain = new Set();
+  posTracked = new Set();
+  const positive = new Set();
+  for (const lot of allLots) {
+    posTracked.add(lot.productId);
+    if (lot._stockConflict) posUncertain.add(lot.productId);
+    if (StockLedger.physical(lot) && lot.quantity > 0) positive.add(lot.productId);
+  }
+  for (const s of stockAll) {
+    if (s._stockConflict || !Number.isSafeInteger(s.quantity) || s.quantity < 0 ||
+        (s.quantity === 0 && positive.has(s.productId))) posUncertain.add(s.productId);
+    else posStock[s.productId] = s.quantity;
+  }
+}
+
+function needsStockCheck(p) {
+  return !!p._stockConflict || posUncertain.has(p.id) || !Object.hasOwn(posStock, p.id);
+}
 let posSearch = '';
 let posCurrentPatient = null;
 let posCurrentRx = null;
@@ -312,23 +336,7 @@ async function renderPOS(container) {
         DB.dbGetAll('products')
       ]);
 
-      posLots = allLots.filter(l => l.status === 'active');
-      const rayonStockMap = {};
-      const hasAnyLotMap = {};
-      allLots.forEach(l => {
-        hasAnyLotMap[l.productId] = true;
-        if (l.status === 'active' && (!l.location || l.location === 'rayon')) {
-          rayonStockMap[l.productId] = (rayonStockMap[l.productId] || 0) + l.quantity;
-        }
-      });
-
-      const productsMap = {};
-      allProducts.forEach(p => { productsMap[p.id] = p; });
-
-      posStock = {};
-      stockAll.forEach(s => { 
-        posStock[s.productId] = (typeof s.quantity === 'number') ? s.quantity : (rayonStockMap[s.productId] || 0);
-      });
+      loadPOSStock(stockAll, allLots);
 
       let products;
       if (isMobile) {
@@ -338,7 +346,7 @@ async function renderPOS(container) {
       }
       posProducts = products.filter(p => p.status !== 'inactive');
       posProducts.forEach(p => {
-        p._hasLots = hasAnyLotMap[p.id] || false;
+        p._hasLots = posTracked.has(p.id);
         posProductsCache.set(p.id, p);
       });
 
@@ -707,23 +715,7 @@ async function refreshPOSData() {
     DB.dbGetAll('products')
   ]);
   
-  posLots = allLots.filter(l => l.status === 'active');
-  const rayonStockMap = {};
-  const hasAnyLotMap = {};
-  allLots.forEach(l => {
-    hasAnyLotMap[l.productId] = true;
-    if (l.status === 'active' && (!l.location || l.location === 'rayon')) {
-      rayonStockMap[l.productId] = (rayonStockMap[l.productId] || 0) + l.quantity;
-    }
-  });
-
-  const productsMap = {};
-  allProducts.forEach(p => { productsMap[p.id] = p; });
-
-  posStock = {};
-  stockAll.forEach(s => { 
-    posStock[s.productId] = (typeof s.quantity === 'number') ? s.quantity : (rayonStockMap[s.productId] || 0);
-  });
+  loadPOSStock(stockAll, allLots);
 
   let products;
   if (isMobile) {
@@ -734,7 +726,7 @@ async function refreshPOSData() {
   
   posProducts = products.filter(p => p.status !== 'inactive');
   posProducts.forEach(p => {
-    p._hasLots = hasAnyLotMap[p.id] || false;
+    p._hasLots = posTracked.has(p.id);
     posProductsCache.set(p.id, p);
   });
   _posDataTime = window._posDataTime = Date.now();
@@ -1116,7 +1108,7 @@ function refreshGrid() {
   grid.innerHTML = visibleList.map(p => {
     const q = posStock[p.id] || 0;
     const inCart = posCart.find(c => c.productId === p.id);
-    const rupt = q === 0;
+    const rupt = q === 0 || needsStockCheck(p);
     const low = q > 0 && q <= (p.minStock || (window._defaultMinStock ? window._defaultMinStock() : 10));
     const isRx = p.requiresPrescription;
     const marginInfo = isAdmin && p.purchasePrice ? `<span class="prod-margin">Marge: ${Math.round(((p.salePrice - p.purchasePrice) / p.salePrice) * 100)}%</span>` : '';
@@ -1128,9 +1120,9 @@ function refreshGrid() {
     const unitFull = p.unit || 'Boîte';
 
     let stockText = '';
-    const locTag = (p.hasLots || p._hasLots) ? ' <small style="font-size:10px;color:var(--primary)">(Rayon)</small>' : '';
+    const locTag = (p.hasLots || posTracked.has(p.id)) ? ' <small style="font-size:10px;color:var(--primary)">(Total)</small>' : '';
     if (rupt) {
-      stockText = '<i data-lucide="x-circle"></i> Rupture' + locTag;
+      stockText = needsStockCheck(p) ? 'Stock à vérifier' : '<i data-lucide="x-circle"></i> Rupture' + locTag;
     } else if (p.allowUnitSale) {
       const totU = (p.unitsPerBox || 1) * (p.subUnitsPerBox || 1);
       const boxes = Math.floor(q / totU);
@@ -1196,6 +1188,7 @@ function refreshGrid() {
 function addToCart(productId, mode = 'box') {
   const p = posProductsCache.get(productId) || posProducts.find(x => x.id === productId);
   if (!p) return;
+  if (needsStockCheck(p)) return UI.toast('Stock à vérifier dans Gestion des Stocks.', 'warning');
   const avail = posStock[productId] || 0;
   const existing = posCart.find(c => c.productId === productId && (c.saleMode || 'box') === mode);
 
@@ -1223,7 +1216,7 @@ function addToCart(productId, mode = 'box') {
   // agrégé (rayon+réserve) ici permettait de vendre bien plus que ce qui est
   // réellement sur l'étagère — le solde "vendu" au-delà du rayon ne provenait
   // d'aucun lot réel, ce qui désynchronisait ensuite le stock agrégé.
-  const isLotTracked = p.hasLots || p._hasLots;
+  const isLotTracked = p.hasLots || posTracked.has(p.id);
   const rayonAvail = isLotTracked
     ? posLots.filter(l => l.productId === productId && l.status === 'active' && (!l.location || l.location === 'rayon')).reduce((s, l) => s + (l.quantity || 0), 0)
     : avail;
@@ -2436,6 +2429,35 @@ async function _prendreEnChargeTransfertImpl(transferId) {
 // ═══════════════════════════════════════════════════════════════════
 // VALIDATION VENTE
 // ═══════════════════════════════════════════════════════════════════
+async function commitSaleStock(saleData, cart, patientName) {
+  const saleId = saleData.id;
+  if (!cart.length) throw new Error('Panier vide.');
+  return StockLedger.commit(cart.map(i => i.productId), ctx => {
+    ctx.add('sales', saleData);
+    const totals = new Map();
+    for (const item of cart) {
+      const pid = item.productId;
+      const p = ctx.product(pid);
+      if (p.status === 'inactive') throw new Error('Produit inactif — ' + p.name);
+      const factor = StockLedger.unitFactor(p, item.saleMode || 'box');
+      const eligible = ctx.lots(pid).filter(l => StockLedger.onShelf(l) &&
+        (!l.expiryDate || UI.daysUntilExpiry(l.expiryDate) > 0))
+        .sort((a, b) => (a.expiryDate || '9999').localeCompare(b.expiryDate || '9999'));
+      if (p.hasLots && !eligible.length) throw new Error('Aucun lot vendable pour ' + p.name);
+      const allocations = ctx.withdraw(pid, StockLedger.quantity(item.qty) * factor, eligible, {
+        subType: 'SALE', reference: 'SALE-' + saleId,
+        note: patientName ? 'Patient ' + patientName : 'Vente comptoir'
+      });
+      ctx.add('saleItems', { saleId, productId: pid, productName: item.name,
+        quantity: item.qty, unitPrice: item.unitPrice, purchasePrice: item.purchasePrice, total: item.total,
+        lotNumber: allocations[0]?.lotNumber || null, lotId: allocations[0]?.lotId || null,
+        saleMode: item.saleMode || 'box', lotAllocations: allocations, stockUnitFactor: factor });
+      totals.set(pid, ctx.balance(pid));
+    }
+    return totals;
+  }, { stores: ['sales', 'saleItems'] });
+}
+
 async function validerVente() {
   // Protection double-clic absolue (avant tout appel async)
   if (window._venteEnCours) { UI.toast('Traitement en cours, veuillez patienter...', 'warning', 2000); return; }
@@ -2446,7 +2468,7 @@ async function validerVente() {
     await _validerVenteLogic();
   } catch (err) {
     console.error(err);
-    UI.toast('Erreur lors de la validation. Veuillez réessayer.', 'error');
+    UI.toast('Vérifiez la vente avant de recommencer. ' + err.message, 'error', 7000);
   } finally {
     window._venteEnCours = false;
     if (window.UI && UI.hideLoader) UI.hideLoader();
@@ -2671,6 +2693,7 @@ async function _validerVenteLogic() {
   if (btn) { btn.disabled = true; btn.textContent = 'Traitement...'; }
   if (window.UI && UI.showLoader) UI.showLoader('Validation de la vente...', 12000);
 
+  let committedTicket = null;
   try {
     // Lazy-load lots pour FEFO (chargés à la demande, pas au démarrage)
     if (!posLots.length) {
@@ -2800,7 +2823,13 @@ async function _validerVenteLogic() {
       insuranceDetails: assurData.insuranceDetails || null
     };
 
-    await DB.dbAdd('sales', saleData);
+    // Le ticket, ses lignes, les lots et les mouvements sont indivisibles.
+    const cart = posCart.map(item => ({ ...item }));
+    const balances = await commitSaleStock(saleData, cart, posCurrentPatient?.name);
+    committedTicket = saleId;
+    posCart = [];
+    balances.forEach((qty, pid) => { posStock[pid] = qty; });
+    window._posDataTime = 0;
 
     // Si cette vente provient de la file de préparation, clôturer le transfert
     if (window._activePrepTransferId) {
@@ -2818,133 +2847,12 @@ async function _validerVenteLogic() {
       if (typeof refreshPrepQueueBadge === 'function') refreshPrepQueueBadge();
     }
 
-    // Charger le stock UNE SEULE FOIS (pas dans la boucle !)
-    const stockAll = await DB.dbGetAll('stock');
-    const stockMap = new Map();
-    stockAll.forEach(s => stockMap.set(s.productId, s));
-
-    // Construire toutes les écritures (lots FEFO, saleItems, stock, movements)
-    // pour TOUS les articles du panier, puis les appliquer en UNE SEULE
-    // transaction IndexedDB (dbTransactionBulk) : soit le stock de tous les
-    // articles est mis à jour, soit rien ne l'est — plus de risque de vente
-    // enregistrée avec un stock partiellement décrémenté en cas de
-    // plantage/fermeture en cours de traitement.
-    const txOps = [];
-    const stockOpIdxByProduct = new Map(); // productId -> index dans txOps (fusion si 2 lignes du même produit)
-    const stockDiscrepancies = []; // Filet de sécurité : quantité vendue non couverte par un lot réel
-
-    for (const item of posCart) {
-      const p = posProductsCache.get(item.productId) || posProducts.find(x => x.id === item.productId);
-      const isBox = (item.saleMode === 'box');
-      const isSub = (item.saleMode === 'subunit');
-      let deductQty = item.qty;
-      if (p?.allowUnitSale) {
-        if (isBox) deductQty = item.qty * (p.unitsPerBox || 1) * (p.subUnitsPerBox || 1);
-        else if (isSub) deductQty = item.qty * (p.unitsPerBox || 1);
-      }
-
-      // FEFO: décrémentation du lot le plus proche de l'expiration
-      let assignedLotNumber = item.fefoLotNumber || null;
-      // Fiabilisation (signalé par l'utilisateur) : lotId est l'IDENTIFIANT
-      // réel du lot (toujours défini, même quand son N° de lot humain est
-      // resté vide — ce champ est facultatif). annulerVente() s'en sert pour
-      // retrouver le BON lot sans ambiguïté, au lieu de chercher par
-      // productId+lotNumber, qui matchait n'importe quel autre lot vide du
-      // même produit dès que plusieurs lots partagent un N° de lot absent.
-      let assignedLotId = item.fefoLotId || null;
-      let remainingQty = deductQty;
-      try {
-        const productLots = posLots
-          .filter(l => l.productId === item.productId && l.status === 'active' && l.quantity > 0 && (!l.location || l.location === 'rayon'))
-          .sort((a, b) => new Date(a.expiryDate) - new Date(b.expiryDate));
-        for (const lot of productLots) {
-          if (remainingQty <= 0) break;
-          const take = Math.min(remainingQty, lot.quantity);
-          lot.quantity -= take;
-          remainingQty -= take;
-          assignedLotNumber = assignedLotNumber || lot.lotNumber;
-          assignedLotId = assignedLotId || lot.id;
-          txOps.push({ store: 'lots', type: 'put', data: lot });
-        }
-      } catch (e) { console.warn('[FEFO] Erreur décrément lot:', e); }
-
-      // Filet de sécurité : si les lots rayon n'ont pas pu fournir toute la
-      // quantité vendue (ne devrait plus arriver — addToCart plafonne
-      // désormais sur le stock rayon réel), tracer l'écart au lieu de le
-      // laisser silencieusement désynchroniser le stock agrégé.
-      if (remainingQty > 0) {
-        stockDiscrepancies.push({ productId: item.productId, productName: item.name, missing: remainingQty });
-        console.warn(`[POS] Vente ${item.name} : ${remainingQty} unité(s) sans lot rayon disponible pour les couvrir.`);
-      }
-
-      txOps.push({
-        store: 'saleItems',
-        type: 'add',
-        data: {
-          id: await DB._generateSyncSafeId(),
-          saleId, productId: item.productId, productName: item.name,
-          quantity: item.qty, unitPrice: item.unitPrice,
-          purchasePrice: item.purchasePrice, total: item.total,
-          lotNumber: assignedLotNumber, lotId: assignedLotId, saleMode: item.saleMode || 'box'
-        }
-      });
-
-      // Lookup stock direct via Map O(1) au lieu de dbGetAll — fusionne les
-      // lignes de panier référençant le même produit en une seule écriture.
-      const existingOpIdx = stockOpIdxByProduct.get(item.productId);
-      if (existingOpIdx !== undefined) {
-        const prevData = txOps[existingOpIdx].data;
-        const nq = Math.max(0, prevData.quantity - deductQty);
-        txOps[existingOpIdx] = { store: 'stock', type: 'put', data: { ...prevData, quantity: nq } };
-        posStock[item.productId] = nq;
-      } else {
-        const se = stockMap.get(item.productId);
-        if (se) {
-          const nq = Math.max(0, se.quantity - deductQty);
-          stockOpIdxByProduct.set(item.productId, txOps.length);
-          txOps.push({ store: 'stock', type: 'put', data: { ...se, quantity: nq } });
-          posStock[item.productId] = nq;
-        }
-      }
-
-      txOps.push({
-        store: 'movements',
-        type: 'add',
-        data: {
-          id: await DB._generateSyncSafeId(),
-          productId: item.productId, type: 'EXIT', subType: 'SALE',
-          quantity: -deductQty, date: new Date().toISOString(),
-          userId: DB.AppState.currentUser?.id,
-          reference: `SALE-${saleId}`,
-          lotNumber: assignedLotNumber,
-          note: posCurrentPatient ? `Patient: ${posCurrentPatient.name}` : 'Vente comptoir',
-        }
-      });
-    }
-
-    if (txOps.length > 0) {
-      try {
-        await DB.dbTransactionBulk(txOps);
-      } catch (txErr) {
-        console.error('[POS] Échec de la transaction stock:', txErr);
-        UI.toast('Vente enregistrée, mais la mise à jour du stock a échoué — signalez ce ticket pour vérification manuelle.', 'error', 8000);
-      }
-    }
-
-    if (stockDiscrepancies.length > 0) {
-      try {
-        await DB.writeAudit('SALE_STOCK_DISCREPANCY', 'sales', saleId, { discrepancies: stockDiscrepancies });
-      } catch (e) { /* silencieux */ }
-      const detail = stockDiscrepancies.map(d => `${d.productName} (${d.missing})`).join(', ');
-      UI.toast(`⚠️ Vente enregistrée, mais le stock rayon ne couvrait pas tout : ${detail}. Vérifiez le stock de ce(s) produit(s).`, 'error', 9000);
-    }
-
     if (posCurrentRx?.id) {
       const rx = await DB.dbGet('prescriptions', posCurrentRx.id);
       if (rx) await DB.dbPut('prescriptions', { ...rx, status: 'dispensed', dispensedAt: Date.now(), dispensedBy: DB.AppState.currentUser?.id, saleId });
     }
 
-    await DB.writeAudit('SALE', 'sales', saleId, { total, items: posCart.length, method, patient: posCurrentPatient?.name });
+    await DB.writeAudit('SALE', 'sales', saleId, { total, items: cart.length, method, patient: posCurrentPatient?.name });
 
     // ── ASSURANCE : Enregistrer la part patient en caisse immédiatement ──
     if (method === 'assurance' && patientPart > 0) {
@@ -2971,8 +2879,8 @@ async function _validerVenteLogic() {
     triggerFeedback('success', `Vente #${String(saleId).padStart(6, '0')} validée !`);
 
     // Afficher reçu officiel
-    const soldPids = [...new Set(posCart.map(c => c.productId))];
-    await afficherRecu(saleId, [...posCart], saleData);
+    const soldPids = [...new Set(cart.map(c => c.productId))];
+    await afficherRecu(saleId, [...cart], saleData);
 
     // ── Auto-impression si activée dans Paramètres ──
     if (getSetting('sale_auto_print') === 'true') {
@@ -3025,7 +2933,13 @@ async function _validerVenteLogic() {
     if (typeof updateAlertBadge === 'function') updateAlertBadge();
 
   } catch (err) {
-    throw err; // Relay to wrapper
+    if (committedTicket == null) throw err;
+    console.error('[Caisse] Incident après validation du ticket', committedTicket, err);
+    posCurrentPatient = null;
+    posCurrentRx = null;
+    posMobilePayState = 'idle';
+    UI.toast('Vente n° ' + committedTicket + ' enregistrée. Ne validez pas une seconde fois. Vérifiez le ticket dans Ventes.', 'warning', 10000);
+    refreshCartUI();
   }
 }
 
@@ -3736,6 +3650,7 @@ async function loadRecentSales() {
 // ═══════════════════════════════════════════════════════════════════
 async function handleRuptureClick(productId) {
   const p = posProductsCache.get(productId) || posProducts.find(x => x.id === productId);
+  if (p && needsStockCheck(p)) return UI.toast('Stock à vérifier dans Gestion des Stocks.', 'warning');
   if (!p || !p.dci) { UI.toast('Rupture de stock — aucune alternative DCI en stock', 'error'); return; }
 
   const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);

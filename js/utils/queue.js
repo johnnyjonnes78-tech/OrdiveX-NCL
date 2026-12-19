@@ -184,8 +184,16 @@ const OperationQueue = (function () {
 
   // Compter les operations en attente (pour le badge UI)
   async function countPending() {
-    var ops = await getPending();
-    return ops.length;
+    // Les opérations de stock sont envoyées exclusivement par StockSync.flush.
+    // Compter par index sans relire toutes les lignes des tickets.
+    const database = db || await _getDB();
+    return new Promise((resolve, reject) => {
+      const tx = database.transaction(STORE_NAME, 'readonly');
+      const index = tx.objectStore(STORE_NAME).index('status');
+      const requests = ['pending', 'error', 'stock_pending'].map(status => index.count(status));
+      tx.onabort = () => reject(tx.error);
+      tx.oncomplete = () => resolve(requests.reduce((sum, req) => sum + req.result, 0));
+    });
   }
 
   // ─────────────────────────────────────────────────

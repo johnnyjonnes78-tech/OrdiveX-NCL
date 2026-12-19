@@ -1,5 +1,5 @@
 {
-  "version": "9.13.7",
-  "date": "2026-12-13",
-  "changelog": "v9.13.7 : Import de facture fournisseur (CSV) ajoute sur la reception de Bon de Commande et sur Factures Fournisseurs - reconnaissance flexible des colonnes par synonymes, gestion de l'encodage Windows-1252 des fichiers grossistes, et creation de produit en un clic pour toute ligne non reconnue (plus aucune ligne ne disparait silencieusement). Fix : l'import CSV de Factures Fournisseurs etait casse (ne lisait jamais aucune ligne reelle) ; les lignes sans produit selectionne sont desormais bloquees a la validation au lieu d'etre ignorees en silence."
+  "version": "9.13.8",
+  "date": "2026-12-18",
+  "changelog": "Stock et connexion hors ligne. Ruptures confirmées, références sans fiche, contrôle des postes et reprise après coupure. Migrations d’accès et de stock requises avant mise en service."
 }

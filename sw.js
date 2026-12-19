@@ -1,13 +1,14 @@
 /**
- * OrdiveX â€” Service Worker
- * Cache-first PWA strategy pour fonctionnement 100% offline
+ * OrdiveX — Service Worker
+ * Le cache inclut la récupération des inventaires et la vérification du projet des opérations de stock.
  */
 
-const CACHE_NAME = 'pharma-cache-v9.13.7';
+const CACHE_PREFIX = 'pharma-cache-' + self.registration.scope + '-v';
+const CACHE_NAME = CACHE_PREFIX + '9.13.8';
 // Lot 5 hardening (F13) : dérivé de CACHE_NAME plutôt qu'une constante
 // séparée, pour ne pas ajouter un 3e endroit à synchroniser manuellement à
 // chaque version (déjà CACHE_NAME + index.html ?v= + version.json).
-const SW_ASSET_VERSION = CACHE_NAME.slice('pharma-cache-v'.length);
+const SW_ASSET_VERSION = CACHE_NAME.slice(CACHE_PREFIX.length);
 // Seuls les .js/.css sont réellement requêtés avec ?v=... à l'exécution
 // (voir les <script>/<link> d'index.html) — les autres types (html, json,
 // png...) sont requêtés sans query string, on les laisse tels quels.
@@ -18,9 +19,18 @@ const ASSETS = [
   './',
   './index.html',
   './manifest.json',
+  './icon.png',
   './css/main.css',
   './css/mobile.css',
+  './js/utils/network-manager.js',
+  './js/utils/barcode-scan.js',
+  './js/utils/barcode-render.js',
+  './js/utils/stability.js',
+  './js/pages/management-control.js',
+  './js/pages/accounting.js',
   './js/db.js',
+  './js/stock-ledger.js',
+  './js/stock-sync.js',
   './js/auth.js',
   './js/ui.js',
   './js/sms.js',
@@ -70,32 +80,10 @@ const ASSETS = [
 // Install: cache all assets individually to avoid global failure
 self.addEventListener('install', event => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then(async cache => {
-      console.log('[SW] Caching app shell individually...');
-      for (const url of ASSETS) {
-        try {
-          // Lot 5 hardening (F13) : pré-cacher sous la MÊME URL (avec ?v=...
-          // pour les .js/.css) que celle que le navigateur demandera
-          // réellement à l'exécution — voir _versionedAssetUrl ci-dessus.
-          // Avant, le pré-cache utilisait l'URL nue tandis que le runtime
-          // demandait l'URL versionnée : deux clés différentes pour le même
-          // fichier, et la clé nue traînait sans jamais être servie ni
-          // invalidée par un simple bump de ?v=.
-          const request = new Request(_versionedAssetUrl(url), { cache: 'reload' });
-          const response = await fetch(request);
-          if (response.ok) {
-            await cache.put(request, response);
-          } else {
-            console.warn(`[SW] Failed to cache ${url}: ${response.status} ${response.statusText}`);
-          }
-        } catch (err) {
-          console.warn(`[SW] Skip caching ${url} due to error:`, err);
-        }
-      }
-    }).then(() => {
-      console.log('[SW] App shell cached. Skipping waiting.');
-      return self.skipWaiting();
-    })
+    // Un échec laisse l'ancien worker actif et sa copie intacte.
+    caches.open(CACHE_NAME).then(cache => cache.addAll(
+      ASSETS.map(url => new Request(_versionedAssetUrl(url), { cache: 'reload' }))
+    )).then(() => self.skipWaiting())
   );
 });
 
@@ -103,7 +91,7 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil(
     caches.keys().then(keys =>
-      Promise.all(keys.filter(k => k !== CACHE_NAME).map(k => caches.delete(k)))
+      Promise.all(keys.filter(k => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME).map(k => caches.delete(k)))
     ).then(() => {
       console.log('[SW] Activated â€” Old caches cleared');
       return self.clients.claim();
@@ -136,11 +124,12 @@ self.addEventListener('message', event => {
 // Fetch: cache-first strategy
 self.addEventListener('fetch', event => {
   const url = event.request.url;
+  const target = new URL(url);
 
   // ── REQUÊTES DE PROBE RÉSEAU ──
   // Intercepter les probes et capturer l'erreur réseau physique
   // pour éviter tout message d'erreur rouge dans la console de la page principale.
-  if (url.includes('_probe=')) {
+  if (target.searchParams.has('_probe')) {
     event.respondWith(
       fetch(event.request)
         .then(response => response)
@@ -155,7 +144,7 @@ self.addEventListener('fetch', event => {
   // ── REQUÊTES SUPABASE (API + Realtime + Auth) ──
   // Intercepter et capturer toutes les erreurs réseau physiques de Supabase
   // pour renvoyer une réponse propre de statut 503, masquant le rouge en console.
-  if (url.includes('supabase.co') || url.includes('supabase.io')) {
+  if (/(^|\.)supabase\.(co|io)$/.test(target.hostname)) {
     event.respondWith(
       fetch(event.request)
         .then(response => response)
@@ -188,7 +177,7 @@ self.addEventListener('fetch', event => {
   if (url.startsWith('chrome-extension')) return;
 
   // Requêtes externes non-Supabase (fonts, CDN) : laisser passer
-  if (!url.startsWith(self.location.origin)) return;
+  if (target.origin !== self.location.origin || !url.startsWith(self.registration.scope)) return;
 
   // ── ASSETS LOCAUX : cache-first ──
   // Lot 5 hardening (F13) : la clé de cache est désormais la requête telle
@@ -204,23 +193,21 @@ self.addEventListener('fetch', event => {
   // provoque de toute façon un nouveau CACHE_NAME et donc un cache
   // entièrement neuf, donc pas de doublon résiduel au-delà d'un seul cycle
   // de version).
-  const cacheKey = event.request;
-
+  // Le lien de pharmacie contient l'adresse Supabase en paramètre. Seul le
+  // document HTML sans paramètres va en cache, dans le sous-dossier de l'application.
+  const navigation = event.request.mode === 'navigate';
+  const cacheKey = navigation ? new URL('index.html', self.registration.scope).href : event.request;
   event.respondWith(
-    caches.match(cacheKey).then(cached => {
+    caches.open(CACHE_NAME).then(async cache => {
+      const cached = await cache.match(cacheKey);
       if (cached) return cached;
-      return fetch(event.request).then(response => {
-        if (!response || response.status !== 200 || response.type === 'opaque') return response;
-        const clone = response.clone();
-        caches.open(CACHE_NAME).then(cache => cache.put(cacheKey, clone));
+      try {
+        const response = await fetch(event.request);
+        if (!navigation && response.ok) await cache.put(cacheKey, response.clone()).catch(() => {});
         return response;
-      }).catch(() => {
-        if (event.request.mode === 'navigate') {
-          return caches.match(new Request(self.location.origin + '/index.html'))
-            .then(r => r || new Response('Offline', { status: 503 }));
-        }
-        return new Response('', { status: 200 });
-      });
+      } catch (_) {
+        return new Response('Ressource indisponible hors ligne', { status: 503 });
+      }
     })
   );
 });

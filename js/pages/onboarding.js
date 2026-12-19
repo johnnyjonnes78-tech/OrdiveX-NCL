@@ -317,8 +317,7 @@ const Onboarding = {
       const settingsToSave = [
         'pharmacy_name', 'pharmacy_slogan', 'pharmacy_address', 'pharmacy_logo',
         'pharmacy_phone', 'pharmacy_email', 'pharmacy_dnpm', 'pharmacy_resp',
-        'min_stock_alert', 'expiry_alert_days', 'currency',
-        'supabase_url', 'supabase_key'
+        'min_stock_alert', 'expiry_alert_days', 'currency'
       ];
       for (const key of settingsToSave) {
         if (this.data[key] !== undefined) {
@@ -450,9 +449,7 @@ const Onboarding = {
 
       if (sbUrl && sbKey) {
         updateStatus('Configuration de la connexion cloud...');
-        await DB.dbPut('settings', { key: 'supabase_url', value: sbUrl });
-        await DB.dbPut('settings', { key: 'supabase_key', value: sbKey });
-        DB.resetSupabaseClient();
+        await DB.configureSupabase(sbUrl, sbKey);
 
         // IMPORTANT : supprimer le timestamp de dernier pull pour forcer un pull COMPLET
         localStorage.removeItem('pharma_last_pull_ts');

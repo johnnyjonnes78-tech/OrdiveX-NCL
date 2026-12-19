@@ -54,6 +54,8 @@ function renderLogin(container) {
             </button>
           </form>
 
+          <button type="button" class="login-repair-link" id="terminal-check" onclick="showTerminalStatus(this)">Vérifier l’accès de ce poste</button>
+          <p id="terminal-status" role="status" style="font-size:13px;overflow-wrap:anywhere" hidden></p>
           <button type="button" class="login-repair-link" onclick="repairAppState()">
             <i data-lucide="life-buoy"></i> Un problème de connexion ? Réparer l'application
           </button>
@@ -115,6 +117,24 @@ function togglePasswordVisibility() {
 }
 window.togglePasswordVisibility = togglePasswordVisibility;
 
+async function showTerminalStatus(button) {
+  const area = document.getElementById('terminal-status');
+  if (!area || button.disabled) return;
+  button.disabled = true;
+  area.hidden = false;
+  area.textContent = 'Vérification du poste en cours…';
+  try {
+    const status = await DB.terminalStatus();
+    const state = !status.available ? 'Registre des postes absent de ce projet.'
+      : !status.enforced ? (status.allowed ? 'Poste enregistré. Contrôle en attente d’activation.' : 'Poste à enregistrer avant activation du contrôle.')
+      : status.allowed ? 'Poste autorisé à synchroniser.' : 'Poste non autorisé. Contactez l’administrateur de la pharmacie.';
+    area.textContent = state + ' Identifiant du poste ' + status.uid;
+  } catch (error) {
+    area.textContent = 'Vérification impossible. Rétablissez la connexion sans effacer les données de ce poste.';
+  } finally { button.disabled = false; }
+}
+window.showTerminalStatus = showTerminalStatus;
+
 function setDemo(u, p) {
   document.getElementById('login-username').value = u;
   document.getElementById('login-password').value = p;
@@ -150,8 +170,10 @@ async function handleLogin(event) {
       // --- PIN POST-LOGIN ---
       await _showPinGate(user);
     } else {
-      if (window.Auth?.lastLoginError === 'no_local_users') {
-        errEl.textContent = 'Impossible de synchroniser les comptes utilisateurs. Vérifiez la connexion Internet et la configuration de synchronisation de ce poste (Paramètres), puis réessayez.';
+      if (window.Auth?.lastLoginError === 'local_storage') {
+        errEl.textContent = "Stockage du poste inaccessible. Vérifiez l’espace libre et relancez l’application sans effacer ses données.";
+      } else if (window.Auth?.lastLoginError === 'no_local_users') {
+        errEl.textContent = "Aucun compte récupérable sur ce poste. Rétablissez la connexion puis vérifiez l’accès du poste sans effacer ses données.";
       } else if (window.Auth?.lastLoginError === 'inactive') {
         errEl.textContent = 'Ce compte a été désactivé. Contactez votre administrateur.';
       } else {
@@ -229,7 +251,7 @@ async function repairAppState() {
   try {
     setStatus('Vérification de l\'état local...');
     setProgress(5);
-    let users = await DB.dbGetAll('users').catch(() => []);
+    let users = (await DB.readSnapshot(['users'])).users;
 
     if (users.length === 0) {
       setStatus('Récupération depuis la sauvegarde locale...');
@@ -237,7 +259,7 @@ async function repairAppState() {
       if (typeof DB._recoverUsersFromLocalBackup === 'function') {
         await DB._recoverUsersFromLocalBackup().catch(() => {});
       }
-      users = await DB.dbGetAll('users').catch(() => []);
+      users = (await DB.readSnapshot(['users'])).users;
     }
 
     const isOnline = (window.NM ? window.NM.isOnline() : navigator.onLine);
@@ -957,6 +979,7 @@ async function renderSettings(container) {
               <button class="btn btn-ghost" onclick="restoreBackup()"><i data-lucide="folder-open"></i> Restaurer</button>
             </div>
             <div style="margin-top:12px;display:flex;flex-direction:column;gap:8px">
+              <button type="button" class="btn btn-sm btn-secondary" onclick="showLocalStockCheck(this)">Contrôler le stock de cette caisse</button>
               <button class="btn btn-sm btn-primary" onclick="triggerPull()"><i data-lucide="cloud-download"></i> Récupérer depuis le Cloud (PULL)</button>
               <button class="btn btn-sm btn-secondary" onclick="DB.syncToSupabase(true)"><i data-lucide="cloud-lightning"></i> Envoyer vers le Cloud (PUSH)</button>
               <button class="btn btn-xs btn-outline-danger" onclick="repairSync()"><i data-lucide="wrench"></i> Réparer l'envoi Cloud</button>
@@ -971,7 +994,7 @@ async function renderSettings(container) {
             Zone Sensible — Configuration du Serveur
           </div>
           <p>
-            Ces clés donnent un accès complet à votre base de données cloud. Ne les partagez jamais avec des personnes non autorisées. Toute modification ici affecte immédiatement toutes les connexions.
+            Utilisez la clé publique du projet de cette pharmacie. Pour ouvrir une autre pharmacie, créez un profil de navigateur distinct. Conservez les données de ce poste.
           </p>
           <form id="supabase-config-form" class="form-grid">
             <div class="form-group">
@@ -1868,25 +1891,112 @@ async function updateUser(id) {
   }
 }
 
-async function doBackup() {
-  const stores = ['products', 'lots', 'stock', 'movements', 'suppliers', 'purchaseOrders', 'sales', 'saleItems', 'prescriptions', 'patients', 'users', 'auditLog', 'settings', 'alerts', 'cashRegister', 'returns'];
-  const backup = {};
-  for (const s of stores) {
-    backup[s] = await DB.dbGetAll(s);
-  }
-  backup._exportDate = new Date().toISOString();
-  backup._version = '1.0';
-
-  const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-  a.download = `pharma_backup_${new Date().toISOString().split('T')[0]}.json`;
-  a.click();
-  UI.toast('Sauvegarde téléchargée', 'success');
+function localPendingDetail(report) {
+  if (!report.pending) return '';
+  const rows = report.pendingRows;
+  const details = report.pendingDetails.map(item => {
+    const when = item.createdAt && new Date(item.createdAt);
+    const date = when && Number.isFinite(when.getTime()) ? when.toLocaleString('fr-FR') : 'Date inconnue';
+    return `<li><strong>${item.label}</strong> · ${date} · ${item.products} produit(s) · ${item.destination}</li>`;
+  });
+  return `<p>Lignes actuellement liées à la file</p>
+    <p>${rows.products} fiches · ${rows.stock} soldes · ${rows.lots} lots · ${rows.movements} mouvements</p>
+    ${report.pendingWithoutProject ? `<p><strong>Opérations sans projet associé (${report.pendingWithoutProject}).</strong> Envoi suspendu. Conservez la sauvegarde de cette caisse.</p>` : ''}
+    ${report.pending>details.length ? '<p>Les cinq premières opérations sont affichées.</p>' : ''}
+    <ol style="padding-left:18px">${details.join('')}</ol>`;
 }
 
-/**
- * RESTAURATION DE SAUVEGARDE (Protocole Zero Loss)
- */
+function localUnconfirmedBreakdown(report) {
+  if (!report.noOperation) return '';
+  const types = [['products','Fiches'], ['stock','Soldes'], ['lots','Lots'], ['movements','Mouvements']];
+  const counts = types.map(([name,label])=>({label, ...report.noOperationByStore[name]}));
+  const missing = counts.reduce((sum,row)=>sum+row.missingOperation,0);
+  const total = {label:'Total',unconfirmed:report.noOperation-missing,missingOperation:missing};
+  return `<div style="margin-top:8px">
+    <p>Nombre d’identifiants produit distincts dans ces lignes <strong>${report.affectedProductIds}</strong>.
+      ${report.missingProductId ? `Lignes sans identifiant exploitable (${report.missingProductId}).` : ''}
+      Une même fiche peut avoir plusieurs lots et mouvements.</p>
+    <div style="overflow:auto;margin:8px 0">
+      <table style="width:100%;font-size:13px;text-align:right">
+        <thead><tr><th scope="col" style="text-align:left">Type</th><th scope="col">Sans opération associée</th>
+          <th scope="col">Opération introuvable</th><th scope="col">Total</th></tr></thead>
+        <tbody>${[...counts,total].map(({label,unconfirmed,missingOperation})=>`
+          <tr><th scope="row" style="text-align:left">${label}</th><td>${unconfirmed}</td>
+            <td>${missingOperation}</td><td><strong>${unconfirmed+missingOperation}</strong></td></tr>`).join('')}</tbody>
+      </table>
+    </div>
+    ${total.unconfirmed ? '<p><strong>Sans opération associée.</strong> La caisse indique que ces lignes ne sont pas confirmées. Elles peuvent provenir de l’ancien envoi ligne par ligne.</p>' : ''}
+    ${missing ? '<p><strong>Opération introuvable.</strong> Ces lignes indiquent un numéro d’opération qui ne figure plus dans la file en attente. Vérifiez la sauvegarde et les reçus du serveur.</p>' : ''}
+    <p>Faites une sauvegarde avant toute intervention. Ne ressaisissez pas ces quantités pour faire baisser le compteur.</p>
+  </div>`;
+}
+
+async function showLocalStockCheck(button) {
+  if (button.disabled) return;
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = 'Vérification en cours…';
+  try {
+    const report = await StockSync.inspectLocal();
+    const rows = [
+      ['Opérations en attente d’envoi', report.pending,
+        'Opérations de stock encore en file sur cette caisse. Une vente peut regrouper plusieurs lignes. Une réponse perdue peut laisser une opération déjà reçue par le serveur dans cette file.', localPendingDetail(report)],
+      ['Opérations liées à une autre pharmacie', report.wrongProject,
+        'Opérations en attente dont le projet enregistré diffère de celui configuré sur cette caisse.'],
+      ['Anciennes suppressions en attente', report.pendingDeletes,
+        'Demandes de suppression de fiches, soldes, lots ou mouvements encore présentes dans l’ancienne file.'],
+      ['Lignes non confirmées sans opération dans la file', report.noOperation,
+        'Ce compteur additionne les fiches, les soldes, les lots et les mouvements à vérifier. Il ne mesure ni les unités manquantes ni les ventes perdues.', localUnconfirmedBreakdown(report)],
+      ['Lignes en conflit ou en attente de justification', report.conflicts,
+        'Lignes signalées après une contradiction entre versions ou une baisse dont les mouvements justificatifs sont encore attendus.'],
+      ['Soldes et lots à rapprocher', report.mismatch,
+        'Produits sans conflit déjà signalé dont le solde est invalide, manque malgré des lots ou diffère du total des lots physiques. Une fiche vierge sans lot est exclue.'],
+      ['Soldes positifs sans lot physique', report.missingLots,
+        'Produits avec une quantité positive sans lot actif, bloqué ou rappelé. Ces trois statuts comptent dans le stock physique.'],
+      ['Références de stock sans fiche', report.unlinked,
+        'Identifiants distincts trouvés dans les soldes ou les lots sans fiche correspondante dans le catalogue de cette caisse, même inactive.'],
+      ['Unités sur les soldes sans fiche', report.unlinkedUnits,
+        'Somme des quantités valides enregistrées sur ces soldes sans fiche. Les quantités des lots ne sont pas ajoutées une seconde fois.'],
+      ['Mouvements sans fiche', report.unlinkedMovements,
+        'Entrées, sorties et autres mouvements qui désignent une fiche absente du catalogue local.'],
+      ['Derniers mouvements absents ou contradictoires', report.invalidHead,
+        `Quand le solde cite un dernier mouvement, celui-ci doit exister, concerner le même produit et donner le même solde final. Ce contrôle exclut les soldes sans lien (${report.withoutHead}).`],
+      ['Mouvements dont le calcul ou le lien est incohérent', report.invalidHistory,
+        `Le solde avant mouvement plus la variation doit donner le solde après mouvement. Si un mouvement précédent est indiqué, son produit et son solde final doivent correspondre. Le calcul exclut les mouvements sans solde de départ (${report.withoutBefore}).`]
+    ];
+    const warning = rows.some(([,value])=>value>0);
+    const message = !report.products || !report.stockRows ? 'Base locale vide ou incomplète. Vérifiez le chargement de la pharmacie.'
+      : warning ? 'Conservez la copie du poste. Vérifiez les opérations en attente et les écarts avant de changer de caisse.'
+      : 'Aucun écart détecté dans cette copie locale. Comparez aussi les autres caisses et le serveur.';
+    const configuration = report.configuration==='local' ? 'Aucun projet Supabase configuré. Les données restent sur ce poste.'
+      : report.configuration==='incomplete' ? 'Configuration Supabase incomplète. Vérifiez la sauvegarde de cette caisse.'
+      : 'Projet Supabase configuré. Connexion et réception des données non vérifiées.';
+    UI.modal('Contrôle local du stock', `
+      <p>${report.products} fiches · ${report.stockRows} soldes · ${report.lotRows} lots · ${report.movements} mouvements</p>
+      <p>${configuration}</p>
+      <p>Calcul vérifiable pour ${report.movements-report.withoutBefore} mouvements sur ${report.movements}.
+        ${report.withoutBefore ? `Solde de départ absent pour ${report.withoutBefore} mouvements.` : ''}</p>
+      <p style="margin:12px 0"><strong>${message}</strong></p>
+      <p style="margin-bottom:6px;font-size:13px">Ouvrez une ligne pour comprendre le chiffre.</p>
+      <div style="max-height:48vh;overflow:auto">
+        ${rows.map(([title,value,help,detail])=>`<details style="border-bottom:1px solid var(--border);padding:8px 0" ${detail?'open':''}>
+          <summary style="cursor:pointer;font-size:14px"><strong style="float:right;margin-left:8px" class="${value?'text-danger':''}">${value}</strong>${title}</summary>
+          <div style="margin:8px 0;font-size:13px;line-height:1.5;color:var(--text)"><p>${help}</p>${detail||''}</div>
+        </details>`).join('')}
+      </div>
+      <p style="margin-top:12px;font-size:12px">Lecture seule. Ce contrôle n’interroge pas le serveur et ne déclenche aucun envoi. Une ligne peut compter dans plusieurs catégories. Ne cumulez pas ces chiffres.</p>`,
+      {footer:'<button class="btn btn-secondary" onclick="UI.closeModal()">Fermer</button>'});
+  } catch (_) {
+    UI.toast('Contrôle interrompu. Le stock de cette caisse reste à vérifier.', 'error');
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
+  }
+}
+window.showLocalStockCheck = showLocalStockCheck;
+
+// Le bouton des paramètres utilise la même copie transactionnelle que la
+// sauvegarde automatique, avec les pièces commerciales et la file de stock.
 function restoreBackup() {
   const input = document.createElement('input');
   input.type = 'file';
@@ -1896,10 +2006,10 @@ function restoreBackup() {
     if (!file) return;
 
     // Double confirmation de sécurité
-    const ok1 = await UI.confirm(`⚠️ ATTENTION : La restauration remplacera TOUTES vos données actuelles par celles du fichier "${file.name}".\n\nSouhaitez-vous continuer ?`);
+    const ok1 = await UI.confirm('La restauration remplacera les tables présentes dans ce fichier. Vérifiez la pharmacie et la date de la copie. Continuer ?');
     if (!ok1) return;
 
-    const ok2 = await UI.confirm(`🛡️ SÉCURITÉ : Un fichier de secours de vos données actuelles va être téléchargé automatiquement AVANT la restauration.\n\nConfirmer le lancement du protocole "Zéro Perte" ?`);
+    const ok2 = await UI.confirm('Une copie de secours du poste sera créée avant le remplacement des données. Confirmer la restauration ?');
     if (!ok2) return;
 
     try {
@@ -1992,14 +2102,7 @@ async function saveSupabaseConfig() {
   if (!form) return;
   const data = Object.fromEntries(new FormData(form));
   try {
-    for (const [key, value] of Object.entries(data)) {
-      const existing = (await DB.dbGetAll('settings')).find(s => s.key === key);
-      if (existing) {
-        await DB.dbPut('settings', { ...existing, value, updatedAt: Date.now() });
-      } else {
-        await DB.dbAdd('settings', { key, value, updatedAt: Date.now() });
-      }
-    }
+    await DB.configureSupabase(data.supabase_url, data.supabase_key);
     UI.toast('Configuration du serveur enregistrée', 'success');
     setTimeout(() => location.reload(), 1500);
   } catch (err) {
@@ -2161,7 +2264,7 @@ window.submitUser = submitUser;
 window.editUser = editUser;
 window.updateUser = updateUser;
 window.saveSettings = saveSettings;
-window.doBackup = doBackup;
+window.doBackup = DB.doBackup;
 window.restoreBackup = restoreBackup;
 window.repairSync = repairSync;
 window.triggerPull = triggerPull;

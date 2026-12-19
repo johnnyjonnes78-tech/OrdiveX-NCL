@@ -11,56 +11,14 @@
       // synchroniser à la main à chaque déploiement — exposé ici sous
       // window.APP_VERSION dès que possible pour que tout le reste du fichier
       // le lise au lieu de le redéclarer.
-      const CURRENT_APP_VERSION = '9.13.7';
+      const CURRENT_APP_VERSION = '9.13.8';
       window.APP_VERSION = CURRENT_APP_VERSION;
 
-      const lastVersion = localStorage.getItem('ordivex_version');
-      if (lastVersion !== CURRENT_APP_VERSION) {
-        // Fiabilisation post-hardening (Lot 8) — cause racine de "la version
-        // change à chaque refresh" : CE script (antérieur au Lot 5) et le
-        // système de mise à jour du Lot 5 (bannière + _reloadWhenSafe, plus
-        // bas dans ce fichier) réagissaient TOUS LES DEUX, indépendamment,
-        // au même événement (nouvelle version déployée) — chacun avec son
-        // propre window.location.reload(). Le Lot 5 recharge PROPREMENT
-        // (attend la fin d'une vente/un formulaire ouvert) puis CE script,
-        // sur le rechargement qui en résulte, détectait à nouveau un écart
-        // de version et détruisait le Service Worker/cache que le Lot 5
-        // venait d'installer correctement — nouveau cycle d'installation,
-        // nouveau rechargement, etc. D'où l'alternance observée sur
-        // plusieurs refresh successifs alors qu'une seule version est
-        // réellement déployée. Le drapeau sessionStorage ci-dessous (posé
-        // par _reloadWhenSafe juste avant SON propre reload, voir plus bas)
-        // indique que CE rechargement précis est déjà le fruit du système
-        // sûr du Lot 5 : dans ce cas, on se contente d'aligner localStorage
-        // et de NE PAS relancer une seconde procédure de nettoyage/reload.
-        var _swManagedReload = false;
-        try { _swManagedReload = sessionStorage.getItem('ordivex_sw_managed_reload') === '1'; } catch (e) {}
-        if (_swManagedReload) {
-          try { sessionStorage.removeItem('ordivex_sw_managed_reload'); } catch (e) {}
-          localStorage.setItem('ordivex_version', CURRENT_APP_VERSION);
-        } else {
-          localStorage.setItem('ordivex_version', CURRENT_APP_VERSION);
-          if (window.caches) {
-            caches.keys().then(function(names) {
-              return Promise.all(names.map(function(name) {
-                return caches.delete(name);
-              }));
-            }).then(function() {
-              if (navigator.serviceWorker) {
-                return navigator.serviceWorker.getRegistrations().then(function(regs) {
-                  return Promise.all(regs.map(function(reg) {
-                    return reg.unregister();
-                  }));
-                });
-              }
-            }).then(function() {
-              window.location.reload();
-            }).catch(function() {
-              window.location.reload();
-            });
-          }
-        }
-      }
+      // Conserver la version hors ligne jusqu'à l'installation complète de la suivante.
+      try {
+        localStorage.setItem('ordivex_version', CURRENT_APP_VERSION);
+        sessionStorage.removeItem('ordivex_sw_managed_reload');
+      } catch (_) { /* stockage non disponible */ }
     })();
   </script>
   <meta charset="UTF-8">
@@ -86,8 +44,8 @@
     rel="stylesheet"
     media="print" onload="this.media='all'"
     onerror="this.remove()">
-  <link rel="stylesheet" href="css/main.css?v=9.13.7">
-  <link rel="stylesheet" href="css/mobile.css?v=9.13.7">
+  <link rel="stylesheet" href="css/main.css?v=9.13.8">
+  <link rel="stylesheet" href="css/mobile.css?v=9.13.8">
   <!-- Fiabilisation post-hardening (Lot 8) : window.APP_VERSION est désormais
        défini une seule fois, dans le tout premier bloc script du head
        (source de vérité unique — voir son commentaire). Ce second littéral
@@ -99,10 +57,10 @@
   <meta name="apple-touch-fullscreen" content="yes">
   <meta name="apple-mobile-web-app-title" content="OrdiveX">
   <link rel="apple-touch-icon" href="./icon.png">
-  <script src="js/vendor/supabase.min.js"></script>
-  <script src="js/vendor/lucide.min.js"></script>
-  <script src="js/vendor/jspdf.umd.min.js"></script>
-  <script src="js/vendor/jspdf.plugin.autotable.min.js"></script>
+  <script src="js/vendor/supabase.min.js?v=9.13.8"></script>
+  <script src="js/vendor/lucide.min.js?v=9.13.8"></script>
+  <script src="js/vendor/jspdf.umd.min.js?v=9.13.8"></script>
+  <script src="js/vendor/jspdf.plugin.autotable.min.js?v=9.13.8"></script>
   <script>
     //  PERFORMANCE: Override lucide.createIcons pour scope automatique ──
     // Au lieu de scanner tout le DOM (lent sur mobile), scope au conteneur actif.
@@ -259,50 +217,52 @@
     </button>
   </nav>
 
-  <script src="js/utils/network-manager.js?v=9.13.7"></script>
-  <script src="js/utils/barcode-scan.js?v=9.13.7"></script>
-  <script src="js/utils/barcode-render.js?v=9.13.7"></script>
-  <script src="js/db.js?v=9.13.7"></script>
-  <script src="js/utils/queue.js?v=9.13.7"></script>
-  <script src="js/auth.js?v=9.13.7"></script>
-  <script src="js/ui.js?v=9.13.7"></script>
-  <script src="js/mobile-money.js?v=9.13.7"></script>
-  <script src="js/sms.js?v=9.13.7"></script>
-  <script src="js/pages/dashboard.js?v=9.13.7"></script>
-  <script src="js/pages/pos.js?v=9.13.7"></script>
-  <script src="js/pages/stock.js?v=9.13.7"></script>
-  <script src="js/pages/products.js?v=9.13.7"></script>
-  <script src="js/pages/sales.js?v=9.13.7"></script>
-  <script src="js/pages/returns.js?v=9.13.7"></script>
-  <script src="js/pages/settings.js?v=9.13.7"></script>
-  <script src="js/pages/prescriptions.js?v=9.13.7"></script>
-  <script src="js/pages/suppliers.js?v=9.13.7"></script>
-  <script src="js/pages/invoices.js?v=9.13.7"></script>
-  <script src="js/pages/patients.js?v=9.13.7"></script>
-  <script src="js/pages/caisse.js?v=9.13.7"></script>
-  <script src="js/pages/traceability.js?v=9.13.7"></script>
-  <script src="js/pages/alerts-engine.js?v=9.13.7"></script>
-  <script src="js/pages/alerts.js?v=9.13.7"></script>
-  <script src="js/pages/print.js?v=9.13.7"></script>
-  <script src="js/pages/onboarding.js?v=9.13.7"></script>
-  <script src="js/pages/insurances.js?v=9.13.7"></script>
-  <script src="js/pages/metrics.js?v=9.13.7"></script>
-  <script src="js/pages/management-control.js?v=9.13.7"></script>
-  <script src="js/pages/accounting.js?v=9.13.7"></script>
-  <script src="js/ui/command-palette.js?v=9.13.7"></script>
-  <script src="js/ui/feedback.js?v=9.13.7"></script>
-  <script src="js/utils/animations.js?v=9.13.7"></script>
-  <script src="js/components/supportWidget.js?v=9.13.7"></script>
-  <script src="js/pages/shifts.js?v=9.13.7"></script>
-  <script src="js/pages/hr.js?v=9.13.7"></script>
-  <script src="js/pages/stock-exits.js?v=9.13.7"></script>
-  <script src="js/pages/inventory.js?v=9.13.7"></script>
-  <script src="js/pages/diagnostic.js?v=9.13.7"></script>
-  <script src="js/utils/pdf-export.js?v=9.13.7"></script>
-  <script src="js/utils/action-guard.js?v=9.13.7"></script>
-  <script src="js/utils/stability.js?v=9.13.7"></script>
-  <script src="js/utils/devtools-guard.js?v=9.13.7"></script>
-  <script src="js/utils/security-lock.js?v=9.13.7"></script>
+  <script src="js/utils/network-manager.js?v=9.13.8"></script>
+  <script src="js/utils/barcode-scan.js?v=9.13.8"></script>
+  <script src="js/utils/barcode-render.js?v=9.13.8"></script>
+  <script src="js/db.js?v=9.13.8"></script>
+  <script src="js/stock-ledger.js?v=9.13.8"></script>
+  <script src="js/stock-sync.js?v=9.13.8"></script>
+  <script src="js/utils/queue.js?v=9.13.8"></script>
+  <script src="js/auth.js?v=9.13.8"></script>
+  <script src="js/ui.js?v=9.13.8"></script>
+  <script src="js/mobile-money.js?v=9.13.8"></script>
+  <script src="js/sms.js?v=9.13.8"></script>
+  <script src="js/pages/dashboard.js?v=9.13.8"></script>
+  <script src="js/pages/pos.js?v=9.13.8"></script>
+  <script src="js/pages/stock.js?v=9.13.8"></script>
+  <script src="js/pages/products.js?v=9.13.8"></script>
+  <script src="js/pages/sales.js?v=9.13.8"></script>
+  <script src="js/pages/returns.js?v=9.13.8"></script>
+  <script src="js/pages/settings.js?v=9.13.8"></script>
+  <script src="js/pages/prescriptions.js?v=9.13.8"></script>
+  <script src="js/pages/suppliers.js?v=9.13.8"></script>
+  <script src="js/pages/invoices.js?v=9.13.8"></script>
+  <script src="js/pages/patients.js?v=9.13.8"></script>
+  <script src="js/pages/caisse.js?v=9.13.8"></script>
+  <script src="js/pages/traceability.js?v=9.13.8"></script>
+  <script src="js/pages/alerts-engine.js?v=9.13.8"></script>
+  <script src="js/pages/alerts.js?v=9.13.8"></script>
+  <script src="js/pages/print.js?v=9.13.8"></script>
+  <script src="js/pages/onboarding.js?v=9.13.8"></script>
+  <script src="js/pages/insurances.js?v=9.13.8"></script>
+  <script src="js/pages/metrics.js?v=9.13.8"></script>
+  <script src="js/pages/management-control.js?v=9.13.8"></script>
+  <script src="js/pages/accounting.js?v=9.13.8"></script>
+  <script src="js/ui/command-palette.js?v=9.13.8"></script>
+  <script src="js/ui/feedback.js?v=9.13.8"></script>
+  <script src="js/utils/animations.js?v=9.13.8"></script>
+  <script src="js/components/supportWidget.js?v=9.13.8"></script>
+  <script src="js/pages/shifts.js?v=9.13.8"></script>
+  <script src="js/pages/hr.js?v=9.13.8"></script>
+  <script src="js/pages/stock-exits.js?v=9.13.8"></script>
+  <script src="js/pages/inventory.js?v=9.13.8"></script>
+  <script src="js/pages/diagnostic.js?v=9.13.8"></script>
+  <script src="js/utils/pdf-export.js?v=9.13.8"></script>
+  <script src="js/utils/action-guard.js?v=9.13.8"></script>
+  <script src="js/utils/stability.js?v=9.13.8"></script>
+  <script src="js/utils/devtools-guard.js?v=9.13.8"></script>
+  <script src="js/utils/security-lock.js?v=9.13.8"></script>
 
   <script>
     const NAV_ITEMS = [
@@ -808,10 +768,8 @@
       if (window._pendingUpdateWorker) {
         window._pendingUpdateWorker.postMessage({ type: 'SKIP_WAITING' });
       } else {
-        // Fallback : forcer le reload
-        if ('caches' in window) {
-          caches.keys().then(names => names.forEach(name => caches.delete(name)));
-        }
+        // Le cache existant reste utilisable si le réseau tombe pendant la mise à jour.
+        navigator.serviceWorker?.getRegistration().then(reg => reg?.update()).catch(() => {});
         // Fiabilisation post-hardening (Lot 8) : même coordination que
         // _reloadWhenSafe — ce reload est lui aussi piloté par le système
         // de mise à jour, pas un reload "spontané".

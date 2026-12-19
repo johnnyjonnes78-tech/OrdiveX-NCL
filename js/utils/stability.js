@@ -138,6 +138,7 @@
         try {
           return await _origGetAll.call(DB, storeName, indexName, indexValue);
         } catch (err) {
+          if (StockSync.protects(storeName)) throw err;
           console.warn('[Stability] dbGetAll("' + storeName + '") failed:', err?.message || err);
           return []; // Retourner un tableau vide au lieu de crasher
         }

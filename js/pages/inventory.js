@@ -581,7 +581,7 @@ window.renderEntryPage = function(page = 1) {
       <td class="ta-c"><strong>${it.systemQty}</strong></td>
       <td class="ta-c">
         <input type="number" class="form-control ta-c" id="phys-qty-${it.id}" value="${it.physicalQty}" min="0" style="width: 80px; font-weight: 700;"
-          oninput="onPhysicalQtyChange(${it.id}, this.value)">
+          required oninput="onPhysicalQtyChange(${it.id}, this.value)">
       </td>
       <td class="ta-c" id="phys-gap-cell-${it.id}"><span class="badge badge-success">0</span></td>
       <td class="ta-r" id="phys-val-cell-${it.id}" style="font-weight:600;">0 GNF</td>
@@ -635,7 +635,14 @@ window.onPhysicalQtyChange = function(itemId, val, shouldUpdateKPI = true) {
   const it = state.currentInventory.products.find(p => p.id === itemId);
   if (!it) return;
 
-  const physical = parseInt(val) || 0;
+  it.invalidQuantity = !/^\d+$/.test(String(val)) || Number(val) > 2147483647;
+  if (it.invalidQuantity) {
+    it.physicalQty = '';
+    const cell = document.getElementById('phys-gap-cell-' + itemId);
+    if (cell) cell.textContent = 'À compléter';
+    return;
+  }
+  const physical = Number(val);
   it.physicalQty = physical;
   it.gap = physical - it.systemQty;
   it.gapValue = it.gap * it.purchasePrice;
@@ -898,6 +905,10 @@ function proceedToValidation() {
   const state = window._inventoryPageState;
   
   // S'assurer que le calcul des écarts est complet
+  if (state.currentInventory.products.some(p => p.invalidQuantity || !Number.isSafeInteger(p.physicalQty) || p.physicalQty < 0)) {
+    UI.toast('Complétez les quantités manquantes. Saisissez 0 pour confirmer un stock nul.', 'warning');
+    return;
+  }
   state.currentInventory.gaps = state.currentInventory.products.filter(p => p.gap !== 0);
   
   state.view = 'validate';
@@ -1034,6 +1045,9 @@ function renderValidateView(container) {
 }
 
 async function confirmValidation() {
+  return StockLedger.once('inventory-validation', savePhysicalInventory);
+}
+async function savePhysicalInventory() {
   const state = window._inventoryPageState;
   const inv = state.currentInventory;
   const gaps = inv.gaps;
@@ -1052,140 +1066,13 @@ async function confirmValidation() {
     const totalGapsCount = gaps.length;
     const netGapsValue = gaps.reduce((sum, g) => sum + g.gapValue, 0);
 
-    // 2. Mettre à jour les stocks et enregistrer les ajustements si l'option est activée
-    const dbAdjustments = [];
-    const dbMovements = [];
-    
-    if (shouldAdjust && totalGapsCount > 0) {
-      const stockAll = await DB.dbGetAll('stock');
-      const allLots = await DB.dbGetAll('lots');
-
-      for (const g of gaps) {
-        const existingStock = stockAll.find(s => s.productId === g.id);
-
-        // Mettre à jour IndexedDB stock
-        if (existingStock) {
-          await DB.dbPut('stock', { ...existingStock, quantity: g.physicalQty });
-        } else {
-          await DB.dbAdd('stock', { productId: g.id, quantity: g.physicalQty, reservedQuantity: 0 });
-        }
-
-        // Répercuter l'écart sur les lots (rayon d'abord, réserve en dernier
-        // recours pour une baisse) — sans cela, le total agrégé change mais
-        // aucun lot ne reflète la quantité réelle, rendant le produit
-        // invisible en rayon ET en réserve au POS après l'inventaire.
-        if (g.gap > 0) {
-          const rayonLot = allLots.find(l => l.productId === g.id && l.status === 'active' && (!l.location || l.location === 'rayon'));
-          if (rayonLot) {
-            rayonLot.quantity = (rayonLot.quantity || 0) + g.gap;
-            await DB.dbPut('lots', rayonLot);
-          } else {
-            const newLotId = await DB.dbAdd('lots', {
-              productId: g.id,
-              lotNumber: 'INV-' + dateStr + '-' + g.id,
-              expiryDate: null,
-              quantity: g.gap,
-              initialQuantity: g.gap,
-              location: 'rayon',
-              status: 'active',
-            });
-            allLots.push({ id: newLotId, productId: g.id, quantity: g.gap, status: 'active', location: 'rayon' });
-          }
-        } else if (g.gap < 0) {
-          let rem = Math.abs(g.gap);
-          const productLots = allLots
-            .filter(l => l.productId === g.id && l.status === 'active')
-            .sort((a, b) => (a.location === 'reserve' ? 1 : 0) - (b.location === 'reserve' ? 1 : 0));
-          for (const lot of productLots) {
-            if (rem <= 0) break;
-            const take = Math.min(rem, lot.quantity || 0);
-            if (take <= 0) continue;
-            lot.quantity = (lot.quantity || 0) - take;
-            rem -= take;
-            await DB.dbPut('lots', lot);
-          }
-        }
-
-        // Préparer l'objet mouvement standard
-        dbMovements.push({
-          id: await DB._generateSyncSafeId(), // id sync-safe : évite les collisions inter-appareils (Lot 1 hardening)
-          productId: g.id,
-          type: g.gap > 0 ? 'ENTRY' : 'EXIT',
-          subType: 'INVENTORY_ADJUSTMENT',
-          quantity: g.gap,
-          date: isoStr,
-          userId: DB.AppState.currentUser?.id,
-          reference: 'INVENTAIRE-' + dateStr,
-          note: `Ajustement inventaire : ${g.observation || 'Écart constaté'}`
-        });
-
-        // Préparer l'ajustement détaillé
-        dbAdjustments.push({
-          date: dateStr,
-          time: new Date(timestamp).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
-          userId: DB.AppState.currentUser?.id,
-          productId: g.id,
-          oldQty: g.systemQty,
-          newQty: g.physicalQty,
-          gap: g.gap,
-          reason: g.observation || 'Inventaire de stock',
-          // L'ID d'inventaire sera lié juste après
-        });
-      }
-
-      // Enregistrer les mouvements
-      for (const mov of dbMovements) {
-        await DB.dbAdd('movements', mov);
-      }
+    const corrections = inv.products.filter(p => p.newSalePrice !== p.originalSalePrice ||
+      (p.newExpiryDate && p.newExpiryDate !== p.originalExpiryDate));
+    const priceExpiryUpdates = corrections.length;
+    if (inv.products.some(p => p.invalidQuantity || !Number.isSafeInteger(p.physicalQty) || p.physicalQty < 0)) {
+      throw new Error('Quantité manquante ou invalide.');
     }
-
-    // 2bis. Appliquer les corrections de prix de vente / péremption saisies
-    // pendant le comptage — INDÉPENDANT de l'écart de quantité (gaps) : un
-    // produit peut avoir un stock physique correct mais un prix ou une date
-    // fautifs à corriger. On ne réécrit que ce qui a réellement changé par
-    // rapport à la valeur de départ, pour ne jamais toucher aux produits non
-    // modifiés pendant ce comptage.
-    let priceExpiryUpdates = 0;
-    for (const p of inv.products) {
-      const priceChanged = p.newSalePrice !== p.originalSalePrice;
-      const expiryChanged = (p.newExpiryDate || '') !== (p.originalExpiryDate || '') && !!p.newExpiryDate;
-      if (!priceChanged && !expiryChanged) continue;
-
-      try {
-        if (priceChanged) {
-          const prod = await DB.dbGet('products', p.id);
-          if (prod) {
-            await DB.dbPut('products', { ...prod, salePrice: p.newSalePrice });
-            // Cascade sur les lots actifs — même convention que l'édition
-            // groupée de produits (js/pages/products.js, lotCascadeFields).
-            const prodLots = (await DB.dbGetAll('lots')).filter(l => l.productId === p.id && l.status === 'active');
-            for (const lot of prodLots) {
-              await DB.dbPut('lots', { ...lot, salePrice: p.newSalePrice });
-            }
-          }
-        }
-        if (expiryChanged) {
-          // Écrit directement sur les lots actifs : products.expiryDate se
-          // resynchronise automatiquement ensuite (voir db.js,
-          // _syncLotExpiryToProduct, déclenché par dbPut sur 'lots').
-          const prodLots = (await DB.dbGetAll('lots')).filter(l => l.productId === p.id && l.status === 'active');
-          for (const lot of prodLots) {
-            await DB.dbPut('lots', { ...lot, expiryDate: p.newExpiryDate });
-          }
-        }
-        await DB.writeAudit('INVENTORY_PRICE_EXPIRY_UPDATE', 'products', p.id, {
-          productName: p.name,
-          priceChanged, expiryChanged,
-          oldSalePrice: p.originalSalePrice, newSalePrice: p.newSalePrice,
-          oldExpiryDate: p.originalExpiryDate, newExpiryDate: p.newExpiryDate,
-        });
-        priceExpiryUpdates++;
-      } catch (e) {
-        console.warn('[Inventory] Erreur mise à jour prix/péremption produit ' + p.id + ':', e);
-      }
-    }
-
-    // 3. Enregistrer la fiche d'inventaire
+    const adjustments = shouldAdjust ? gaps : [];
     const newInventoryDoc = {
       date: dateStr,
       datetime: isoStr,
@@ -1215,15 +1102,33 @@ async function confirmValidation() {
       }))
     };
 
-    const savedInventoryId = await DB.dbAdd('inventories', newInventoryDoc);
-
-    // Relier et sauvegarder les ajustements individuels
-    if (shouldAdjust && dbAdjustments.length > 0) {
-      for (const adj of dbAdjustments) {
-        adj.inventoryId = savedInventoryId;
-        await DB.dbAdd('inventoryAdjustments', adj);
+    const savedInventoryId = await StockLedger.commit([...adjustments, ...corrections].map(p => p.id), ctx => {
+      const inventory = ctx.add('inventories', newInventoryDoc);
+      for (const g of adjustments) {
+        ctx.adjust(g.id, g.systemQty, g.physicalQty, { subType: 'INVENTORY_ADJUSTMENT',
+          reference: 'INVENTAIRE-' + inventory.id, note: g.observation || 'Écart inventaire' });
+        ctx.add('inventoryAdjustments', { inventoryId: inventory.id, date: dateStr, time: isoStr.slice(11, 16),
+          productId: g.id, userId: DB.AppState.currentUser?.id, oldQty: g.systemQty, newQty: g.physicalQty,
+          gap: g.physicalQty - g.systemQty, reason: g.observation || 'Inventaire' });
       }
-    }
+      for (const item of corrections) {
+        const product = ctx.product(item.id);
+        const active = ctx.lots(item.id).filter(l => l.status === 'active' && l.quantity > 0);
+        const patch = {};
+        if (item.newSalePrice !== item.originalSalePrice) {
+          if (Number(product.salePrice || 0) !== item.originalSalePrice) throw StockLedger.conflict();
+          patch.salePrice = item.newSalePrice;
+        }
+        if (item.newExpiryDate && item.newExpiryDate !== item.originalExpiryDate) {
+          if (active.length > 1) throw new Error('Plusieurs lots pour ' + item.name + '. Vérifiez leurs dates individuellement.');
+          if ((product.expiryDate || '') !== item.originalExpiryDate) throw StockLedger.conflict();
+          patch.expiryDate = item.newExpiryDate;
+        }
+        ctx.put('products', { ...product, ...patch });
+        for (const lot of active) ctx.saveLot(lot, patch);
+      }
+      return inventory.id;
+    }, { stores: ['inventories', 'inventoryAdjustments'] });
 
     // Écrire dans le journal d'audit
     await DB.writeAudit('INVENTORY_VALIDATED', 'stock', savedInventoryId, {

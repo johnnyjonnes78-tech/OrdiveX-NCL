@@ -906,66 +906,19 @@ async function _annulerVenteImpl(saleId) {
     if (!sale) { UI.toast("Vente introuvable", "error"); return; }
     if (sale.status === 'annulled') { UI.toast("Vente déjà annulée", "info"); return; }
 
-    const allSaleItems = await DB.dbGetAll('saleItems');
-    const items = allSaleItems.filter(si => si.saleId === saleId);
-
-    const stockAll = await DB.dbGetAll('stock');
-    const stockMap = new Map();
-    stockAll.forEach(s => stockMap.set(s.productId, s));
-
-    const lotsAll = await DB.dbGetAll('lots');
-    const productsAll = await DB.dbGetAll('products');
-    const prodMap = new Map(productsAll.map(p => [p.id, p]));
-
-    for (const item of items) {
-      const p = prodMap.get(item.productId);
-      let deductQty = item.quantity;
-      if (p?.allowUnitSale) {
-        if (item.saleMode === 'box') deductQty = item.quantity * (p.unitsPerBox || 1) * (p.subUnitsPerBox || 1);
-        else if (item.saleMode === 'subunit') deductQty = item.quantity * (p.unitsPerBox || 1);
+    const items = await DB.dbGetAll('saleItems', 'saleId', saleId);
+    if (!items.length || sale.returnStatus) throw new Error('Vente sans lignes ou déjà retournée. Vérification nécessaire.');
+    await StockLedger.commit(items.map(i => i.productId), ctx => {
+      const current = ctx.get('sales', saleId);
+      if (current.status === 'annulled' || current.returnStatus ||
+          StockLedger.version(current) !== StockLedger.version(sale)) throw StockLedger.conflict();
+      for (const item of items) {
+        StockLedger.restock(ctx, item, item.quantity, 0, {
+          subType: 'SALE_CANCEL', reference: 'CANCEL-' + saleId, note: 'Annulation vente'
+        });
       }
-
-      // 1. Restaurer le stock global
-      const se = stockMap.get(item.productId);
-      if (se) {
-        await DB.dbPut('stock', { ...se, quantity: (se.quantity || 0) + deductQty });
-      }
-
-      // 2. Restaurer le lot
-      // Fiabilisation (signalé par l'utilisateur) : priorité à lotId (ventes
-      // depuis ce correctif — identifiant réel du lot, fiable même quand son
-      // N° de lot humain est resté vide, ce champ étant facultatif) ; repli
-      // sur l'ancien matching par productId+lotNumber pour les ventes
-      // antérieures à ce correctif, qui n'ont pas encore de lotId. Avant,
-      // ce repli était le SEUL chemin — ambigu dès que plusieurs lots du
-      // même produit partageaient un N° de lot vide.
-      if (item.lotId || item.lotNumber) {
-        const lot = item.lotId
-          ? lotsAll.find(l => l.id === item.lotId)
-          : lotsAll.find(l => l.productId === item.productId && l.lotNumber === item.lotNumber);
-        if (lot) {
-          lot.quantity = (lot.quantity || 0) + deductQty;
-          lot.status = 'active';
-          await DB.dbPut('lots', lot);
-        }
-      }
-
-      // 3. Mouvement de stock inverse
-      await DB.dbAdd('movements', {
-        id: await DB._generateSyncSafeId(),
-        productId: item.productId,
-        type: 'ENTRY',
-        subType: 'SALE_CANCEL',
-        quantity: deductQty,
-        date: new Date().toISOString(),
-        userId: DB.AppState.currentUser?.id,
-        reference: `CANCEL-${saleId}`,
-        lotNumber: item.lotNumber || null
-      });
-    }
-
-    sale.status = 'annulled';
-    await DB.dbPut('sales', sale);
+      ctx.put('sales', { ...current, status: 'annulled' });
+    }, { records: [['sales', saleId]] });
 
     await DB.writeAudit('SALE_CANCEL', 'sales', saleId, { total: sale.total });
     UI.toast("Vente annulée avec succès et stocks restaurés", "success");

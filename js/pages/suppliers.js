@@ -1262,7 +1262,7 @@ async function receiveOrder(orderId) {
     const remaining = Math.max(0, Number(item.quantity) - (Number(item.receivedQty) || 0));
     item._recvQty = remaining;
     item._recvLot = `LOT-AUTO-${Date.now()}-${idx}`;
-    item._recvExpiry = prod && prod.expiryDate ? prod.expiryDate : '';
+    item._recvExpiry = '';
     item._recvPrice = item.unitPrice || (prod ? prod.purchasePrice : 0);
     item._recvSalePrice = prod ? prod.salePrice : 0;
     item._recvConform = '1';
@@ -1492,7 +1492,7 @@ function renderReceivePagination(page) {
       <div class="receive-item-fields" style="display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px;">
         <div class="form-group">
           <label>Qté reçue</label>
-          <input type="number" class="form-control" value="${item._recvQty}" min="0" max="${recvMax}" onchange="window._currentReceiveOrder.items[${idx}]._recvQty = parseInt(this.value)||0">
+          <input type="number" class="form-control" value="${item._recvQty}" min="0" max="${recvMax}" onchange="window._currentReceiveOrder.items[${idx}]._recvQty = this.value">
         </div>
         <div class="form-group">
           <label>Prix achat (est.)</label>
@@ -1504,7 +1504,7 @@ function renderReceivePagination(page) {
         </div>
         <div class="form-group">
           <label>N° de Lot</label>
-          <input type="text" class="form-control" value="${item._recvLot}" placeholder="LOT-XXXX" onchange="window._currentReceiveOrder.items[${idx}]._recvLot = this.value">
+          <input type="text" class="form-control" value="${String(item._recvLot || '').replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')}" placeholder="LOT-XXXX" onchange="window._currentReceiveOrder.items[${idx}]._recvLot = this.value">
         </div>
         <div class="form-group">
           <label>Date expiration</label>
@@ -1554,6 +1554,7 @@ async function importReceiveInvoiceCSV(file) {
     let matchedCount = 0;
     const stillUnresolved = [];
 
+    const matched = new Map();
     parsed.rows.forEach(row => {
       if (!row.quantity || row.quantity <= 0) return; // rien de livré sur cette ligne — pas une erreur, juste rien à réceptionner
       const product = _matchProductForImportRow(row, products);
@@ -1562,14 +1563,15 @@ async function importReceiveInvoiceCSV(file) {
         : -1;
 
       if (product && itemIdx !== -1) {
-        // Article du Bon de Commande, reconnu : on assigne (pas on incrémente)
-        // pour que ré-importer le même fichier deux fois reste sans danger.
-        order.items[itemIdx]._recvQty = row.quantity;
-        if (row.unitPrice > 0) order.items[itemIdx]._recvPrice = row.unitPrice;
+        if (matched.has(itemIdx)) {
+          throw new Error('Plusieurs lignes pour ' + product.name + '. Vérifiez les lots et saisissez chaque livraison séparément.');
+        }
+        matched.set(itemIdx, row);
         matchedCount++;
       } else {
         stillUnresolved.push({
           code: row.code, name: row.name, quantity: row.quantity, unitPrice: row.unitPrice,
+          lotNumber: row.lotNumber, expiryDate: row.expiryDate,
           suggestedSalePrice: row.suggestedSalePrice,
           matchedProductId: product ? product.id : null,
           matchedProductName: product ? product.name : null,
@@ -1578,6 +1580,16 @@ async function importReceiveInvoiceCSV(file) {
       }
     });
 
+    // Le fichier remplace le préremplissage du bon uniquement après validation.
+    order.items.forEach((item, idx) => {
+      const row = matched.get(idx);
+      item._recvQty = row ? StockLedger.quantity(row.quantity) : 0;
+      if (row) {
+        item._recvLot = row.lotNumber || '';
+        item._recvExpiry = row.expiryDate || '';
+      }
+      if (row?.unitPrice > 0) item._recvPrice = row.unitPrice;
+    });
     window._currentReceiveUnresolved = stillUnresolved;
     renderReceivePagination();
     _renderReceiveUnresolvedLines();
@@ -1687,15 +1699,23 @@ async function _resolveUnmatchedReceiveLine(i, action) {
       unitPrice: line.unitPrice,
       receivedQty: 0,
       _recvQty: line.quantity,
-      _recvLot: `LOT-AUTO-${Date.now()}-${order.items.length}`,
-      _recvExpiry: '',
+      _recvLot: line.lotNumber || '',
+      _recvExpiry: line.expiryDate || '',
       _recvPrice: line.unitPrice,
       _recvSalePrice: line.suggestedSalePrice || 0,
       _recvConform: '1',
       _addedFromInvoice: true,
     });
   } else {
-    order.items[itemIdx]._recvQty = (Number(order.items[itemIdx]._recvQty) || 0) + line.quantity;
+    const item = order.items[itemIdx];
+    if (Number(item._recvQty) > 0 && ((item._recvLot || '') !== (line.lotNumber || '') ||
+        (item._recvExpiry || '') !== (line.expiryDate || ''))) {
+      UI.toast('Lots ou péremptions distincts. Saisissez ces livraisons séparément.', 'warning');
+      return;
+    }
+    item._recvLot = line.lotNumber || '';
+    item._recvExpiry = line.expiryDate || '';
+    item._recvQty = (Number(item._recvQty) || 0) + line.quantity;
     if (line.unitPrice > 0) order.items[itemIdx]._recvPrice = line.unitPrice;
   }
 
@@ -1748,6 +1768,7 @@ async function _confirmReceiveOrderImpl(orderId) {
     if (!proceed) return;
   }
 
+  for (const item of order.items) StockLedger.quantity(item._recvQty, true);
   let hasNonConformity = false;
   const updatedItems = [];
   const invoiceItems = [];
@@ -1759,13 +1780,13 @@ async function _confirmReceiveOrderImpl(orderId) {
   const supplierName = sup ? sup.name : 'Inconnu';
 
   // 1. Génération de la facture fournisseur (si coché)
-  let invoiceId = null;
+  let invoiceId = null, receiptInvoice = null;
   const gs = (key) => (window._appSettings || {})[key];
   if (createInvoice) {
     let validationError = null;
     for (let idx = 0; idx < (order.items || []).length; idx++) {
       const item = order.items[idx];
-      const qtyReceived = parseInt(item._recvQty) || 0;
+      const qtyReceived = Number(item._recvQty);
       const conform = item._recvConform === '1';
       const lotNumber = (item._recvLot || '').trim();
       const expiryDate = item._recvExpiry || '';
@@ -1793,7 +1814,7 @@ async function _confirmReceiveOrderImpl(orderId) {
 
     for (let idx = 0; idx < (order.items || []).length; idx++) {
       const item = order.items[idx];
-      const qtyReceived = parseInt(item._recvQty) || 0;
+      const qtyReceived = Number(item._recvQty);
       const conform = item._recvConform === '1';
       const recvPrice = parseFloat(item._recvPrice || item.unitPrice || 0);
       const recvSalePrice = parseFloat(item._recvSalePrice || 0);
@@ -1818,8 +1839,9 @@ async function _confirmReceiveOrderImpl(orderId) {
       return;
     }
 
-    invoiceId = await DB.dbAdd('invoices', {
-      id: await DB._generateSyncSafeId(), // évite les collisions d'id inter-appareils (voir audit factures)
+    invoiceId = StockLedger.id();
+    receiptInvoice = {
+      id: invoiceId,
       invoiceNumber: invoiceNum,
       supplierId: order.supplierId,
       supplierName: supplierName,
@@ -1832,23 +1854,13 @@ async function _confirmReceiveOrderImpl(orderId) {
       paidDate: invoicePaidStatus === 'oui' ? (invoicePaidDate || invoiceDate || new Date().toISOString().split('T')[0]) : null,
       note: `Facture générée automatiquement à la réception du Bon de Commande N° ${order.orderNumber}.`,
       createdBy: DB.AppState.currentUser?.id,
-    });
-    
-    await DB.writeAudit('VALIDATE_INVOICE', 'invoices', invoiceId, { invoiceNumber: invoiceNum, totalAmount: invoiceTotal });
+    };
   }
-
-  // 2. Traitement des lots, du stock et des mouvements — regroupés dans UNE
-  // SEULE transaction IndexedDB (dbTransactionBulk) : soit tout s'applique,
-  // soit rien, même en cas de plantage/fermeture en cours de traitement.
-  const stockAll = await DB.dbGetAll('stock');
-  const stockByProduct = new Map(stockAll.map(s => [Number(s.productId), s]));
-  const stockOpByProduct = new Map(); // productId -> op déjà poussée dans txOps (fusion si 2 lignes du même produit)
-  const txOps = [];
-  const priceCascadeItems = [];
+  const received = [];
 
   for (let idx = 0; idx < (order.items || []).length; idx++) {
     const item = order.items[idx];
-    const qtyReceived = parseInt(item._recvQty) || 0;
+    const qtyReceived = Number(item._recvQty);
     const lotNumber = item._recvLot || '';
     const expiryDate = item._recvExpiry || '';
     const conform = item._recvConform === '1';
@@ -1865,136 +1877,33 @@ async function _confirmReceiveOrderImpl(orderId) {
       quantity: item.quantity,
       unitPrice: recvPrice,
       salePrice: recvSalePrice,
-      receivedQty: previouslyReceived + qtyReceived,
+      receivedQty: previouslyReceived + (conform ? qtyReceived : 0),
       lotNumber,
       expiryDate,
       conform
     });
 
     if (qtyReceived > 0 && conform) {
-      const pid = Number(item.productId);
-
-      txOps.push({
-        store: 'lots',
-        type: 'add',
-        data: {
-          productId: item.productId,
-          lotNumber,
-          expiryDate,
-          quantity: qtyReceived,
-          initialQuantity: qtyReceived,
-          receiptDate: new Date().toISOString().split('T')[0],
-          supplierId: order.supplierId,
-          status: 'active',
-          invoiceId: invoiceId,
-          invoiceRef: createInvoice ? invoiceNum : null,
-          // Coût réellement payé pour CE lot précis — plus jamais écrasé
-          // rétroactivement par une réception ultérieure sur le même produit.
-          purchasePrice: recvPrice,
-          salePrice: recvSalePrice || undefined,
-        }
-      });
-
-      let stockOp = stockOpByProduct.get(pid);
-      if (stockOp) {
-        stockOp.data.quantity += qtyReceived;
-      } else {
-        const existing = stockByProduct.get(pid);
-        stockOp = existing
-          ? { store: 'stock', type: 'put', data: { ...existing, quantity: (existing.quantity || 0) + qtyReceived } }
-          : { store: 'stock', type: 'add', data: { productId: pid, quantity: qtyReceived, reservedQuantity: 0 } };
-        stockOpByProduct.set(pid, stockOp);
-        txOps.push(stockOp);
-      }
-
-      txOps.push({
-        store: 'movements',
-        type: 'add',
-        data: {
-          id: await DB._generateSyncSafeId(),
-          productId: pid, type: 'ENTRY', subType: 'PURCHASE',
-          quantity: qtyReceived, lotNumber, date: new Date().toISOString(),
-          userId: DB.AppState.currentUser?.id, reference: order.orderNumber,
-          invoiceRef: createInvoice ? invoiceNum : null,
-        }
-      });
-
-      priceCascadeItems.push({ productId: item.productId, recvPrice, recvSalePrice, expiryDate });
+      received.push({ productId: Number(item.productId), unitPrice: recvPrice, salePrice: recvSalePrice,
+        supplierId: order.supplierId, quantity: qtyReceived, lotNumber, expiryDate });
     }
   }
-
-  if (txOps.length > 0) {
-    try {
-      await DB.dbTransactionBulk(txOps);
-    } catch (txErr) {
-      console.error('[Receipt] Échec de la transaction stock:', txErr);
-      UI.toast('Erreur lors de la mise à jour du stock — aucune donnée n\'a été modifiée. Réessayez.', 'error', 6000);
-      return;
-    }
-  }
-
-  // Mise à jour des prix/date catalogue produits — best-effort, non bloquant
-  // (n'affecte pas la cohérence du stock, qui est déjà garantie ci-dessus)
-  for (const pc of priceCascadeItems) {
-    try {
-      const productsAll = await DB.dbGetAll('products');
-      const existingProd = productsAll.find(p => Number(p.id) === Number(pc.productId));
-      if (existingProd) {
-        let updatedProd = false;
-        if (pc.recvPrice && existingProd.purchasePrice !== pc.recvPrice) {
-          existingProd.purchasePrice = pc.recvPrice;
-          updatedProd = true;
-        }
-        if (pc.recvSalePrice && existingProd.salePrice !== pc.recvSalePrice) {
-          existingProd.salePrice = pc.recvSalePrice;
-          updatedProd = true;
-        }
-        if (pc.expiryDate && existingProd.expiryDate !== pc.expiryDate) {
-          existingProd.expiryDate = pc.expiryDate;
-          updatedProd = true;
-        }
-        if (updatedProd) {
-          existingProd.updatedAt = Date.now();
-          await DB.dbPut('products', existingProd);
-          window._allProducts = null; // force reload
-          window._invoicesProducts = null; // force reload
-
-          // Fiabilisation (signalé par l'utilisateur) : purchasePrice/salePrice
-          // ne sont plus propagés ici vers les lots déjà actifs — un lot garde
-          // le coût réellement payé à sa réception (voir même correctif dans
-          // invoices.js/products.js). Ne reste que la date de péremption, qui
-          // n'a pas cette même raison d'être (chaque lot a la sienne).
-          if (pc.expiryDate) {
-            try {
-              const allLots = await DB.dbGetAll('lots');
-              const productLots = allLots.filter(l => Number(l.productId) === Number(pc.productId) && l.status === 'active');
-              for (const lot of productLots) {
-                await DB.dbPut('lots', { ...lot, expiryDate: pc.expiryDate, updatedAt: Date.now() });
-              }
-            } catch (cascadeErr) {
-              console.warn('[Receipt Sync] Erreur cascade lots:', cascadeErr);
-            }
-          }
-        }
-      }
-    } catch (prodErr) {
-      console.warn('[Receipt] Erreur mise à jour prix/date produit:', prodErr);
-    }
-  }
-
   const note = document.getElementById('recv-note')?.value || '';
   const allReceived = updatedItems.every(i => i.receivedQty >= i.quantity);
-
-  await DB.dbPut('purchaseOrders', {
-    ...order,
-    items: updatedItems,
-    status: hasNonConformity ? 'partial' : (allReceived ? 'received' : 'partial'),
-    receivedAt: Date.now(),
-    receiveNote: note,
-    hasNonConformity,
-    invoiceId: invoiceId,
-    invoiceRef: createInvoice ? invoiceNum : null,
-  });
+  try {
+    await StockLedger.commit(received.map(r => r.productId), ctx => {
+      const current = ctx.get('purchaseOrders', orderId);
+      if (StockLedger.version(current) !== StockLedger.version(order) ||
+          ['received', 'cancelled'].includes(current.status)) throw StockLedger.conflict();
+      if (receiptInvoice) ctx.add('invoices', receiptInvoice);
+      for (const item of received) StockLedger.purchase(ctx, item, receiptInvoice, { reference: current.orderNumber });
+      ctx.put('purchaseOrders', { ...current, items: updatedItems,
+        status: hasNonConformity || !allReceived ? 'partial' : 'received',
+        receivedAt: Date.now(), receiveNote: note, hasNonConformity, invoiceId,
+        invoiceRef: createInvoice ? invoiceNum : null });
+    }, { stores: ['invoices'], records: [['purchaseOrders', orderId]] });
+  } catch (error) { UI.toast('Réception annulée — ' + error.message, 'error', 8000); return; }
+  if (receiptInvoice) await DB.writeAudit('VALIDATE_INVOICE', 'invoices', invoiceId, { invoiceNumber: invoiceNum, totalAmount: invoiceTotal });
 
   await DB.writeAudit('RECEIVE_ORDER', 'purchaseOrders', orderId, { hasNonConformity, invoiceCreated: createInvoice });
 
@@ -2287,11 +2196,6 @@ async function importOrdersFile(file) {
     var products = (await DB.dbGetAll('products')).filter(function(p) { return p.status !== 'inactive'; });
     var suppliers = await DB.dbGetAll('suppliers');
     var existingOrders = await DB.dbGetAll('purchaseOrders');
-    var productMap = {};
-    products.forEach(function(p) {
-      productMap[(p.name || '').toLowerCase().trim()] = p;
-      if (p.code) productMap[p.code.toLowerCase().trim()] = p;
-    });
     var supplierMap = {};
     suppliers.forEach(function(s) { supplierMap[(s.name || '').toLowerCase().trim()] = s; });
     var existingNumbers = new Set(existingOrders.map(function(o) { return o.orderNumber; }));
@@ -2319,16 +2223,19 @@ async function importOrdersFile(file) {
         for (var ii = 0; ii < (orderData.items || []).length; ii++) {
           var item = orderData.items[ii];
           if (!item.productName && !item.productId) continue;
-          var product = item.productName ? productMap[item.productName.toLowerCase().trim()] : null;
-          if (!product && item.productId) product = products.find(function(p) { return p.id === item.productId; });
-          var qty = Math.max(0, parseInt(item.quantity) || 0);
+          const possible = products.filter(p => (item.productId && Number(item.productId) === p.id) ||
+            (item.productName && [p.name, p.code].some(v => StockLedger.key(v) === StockLedger.key(item.productName))));
+          if (possible.length > 1) throw new Error('Médicament ambigu — ' + item.productName);
+          const product = possible[0];
+          const qty = StockLedger.quantity(item.quantity, true);
           if (qty <= 0) continue;
           resolvedItems.push({
             productId: product ? product.id : null,
             productName: item.productName || (product ? product.name : 'Inconnu'),
             quantity: qty,
             unitPrice: Math.max(0, parseFloat(item.unitPrice) || (product ? product.purchasePrice : 0) || 0),
-            receivedQty: Math.max(0, parseInt(item.receivedQty) || 0),
+            receivedQty: item.receivedQty == null || item.receivedQty === '' ?
+              (orderData.status === 'received' ? qty : 0) : StockLedger.quantity(item.receivedQty, true),
             lotNumber: item.lotNumber || '',
             expiryDate: item.expiryDate || ''
           });
@@ -2349,30 +2256,19 @@ async function importOrdersFile(file) {
           importedAt: new Date().toISOString()
         };
 
-        var orderId = await DB.dbAdd('purchaseOrders', newOrder);
-        existingNumbers.add(newOrder.orderNumber);
-
-        // Auto stock for received orders
-        if (newOrder.status === 'received') {
-          for (var si = 0; si < resolvedItems.length; si++) {
-            var ri = resolvedItems[si];
-            var qtyR = ri.receivedQty || ri.quantity;
-            if (qtyR > 0 && ri.productId) {
-              try {
-                var lotNum = ri.lotNumber || '';
-                await DB.dbAdd('lots', { productId: ri.productId, lotNumber: lotNum, expiryDate: ri.expiryDate || '', quantity: qtyR, initialQuantity: qtyR, receiptDate: new Date().toISOString().split('T')[0], supplierId: supplierId, status: 'active' });
-                var stockAll = await DB.dbGetAll('stock');
-                var existing = stockAll.find(function(s) { return s.productId === ri.productId; });
-                if (existing) { await DB.dbPut('stock', Object.assign({}, existing, { quantity: existing.quantity + qtyR })); }
-                else { await DB.dbAdd('stock', { productId: ri.productId, quantity: qtyR, reservedQuantity: 0 }); }
-                await DB.dbAdd('movements', { id: await DB._generateSyncSafeId(), productId: ri.productId, type: 'ENTRY', subType: 'PURCHASE_IMPORT', quantity: qtyR, lotNumber: lotNum, date: new Date().toISOString(), userId: DB.AppState.currentUser ? DB.AppState.currentUser.id : null, reference: newOrder.orderNumber + ' (Import)' });
-                stockUpdated++;
-              } catch (se) { errors.push('Stock ' + ri.productName + ': ' + (se.message || se)); }
-            }
+        const isReceipt = newOrder.status === 'received';
+        const intake = isReceipt ? resolvedItems : [];
+        if (isReceipt) newOrder.receivedAt = Date.now();
+        const orderId = await StockLedger.commit(intake.map(row => row.productId), ctx => {
+          const doc = ctx.add('purchaseOrders', newOrder);
+          for (const row of intake) {
+            StockLedger.purchase(ctx, { ...row, supplierId, quantity: row.receivedQty },
+              null, { reference: doc.orderNumber, subType: 'PURCHASE_IMPORT' });
           }
-          var saved = await DB.dbGet('purchaseOrders', orderId);
-          if (saved) await DB.dbPut('purchaseOrders', Object.assign({}, saved, { receivedAt: Date.now() }));
-        }
+          return doc.id;
+        }, { stores: ['purchaseOrders'] });
+        stockUpdated += intake.length;
+        existingNumbers.add(newOrder.orderNumber);
 
         await DB.writeAudit('IMPORT_ORDER', 'purchaseOrders', orderId, { orderNumber: newOrder.orderNumber, itemCount: resolvedItems.length, totalAmount: totalAmount });
         imported++;
@@ -2413,16 +2309,17 @@ function _parseImportCSV(text) {
     var headers = lines[0].split(sep).map(function(h) { return h.trim().toLowerCase().replace(/['"﻿]/g, ''); });
     var orderMap = {};
     for (var i = 1; i < lines.length; i++) {
-      var cols = lines[i].split(sep).map(function(c) { return c.trim().replace(/^["']|["']$/g, ''); });
-      if (cols.length < 3) continue;
+      var cols = StockLedger.csvRow(lines[i], sep);
+      if (cols.length !== headers.length) throw new Error('Colonnes incorrectes à la ligne ' + (i + 1));
       var row = {};
       headers.forEach(function(h, idx) { row[h] = cols[idx] || ''; });
       var orderNum = row.n_bc || row.ordernumber || row.order_number || row.bc || ('CSV-IMP-' + Date.now() + '-' + i);
       var supplierName = row.fournisseur || row.suppliername || row.supplier || '';
       var productName = row.produit || row.productname || row.product || '';
-      var quantity = Math.max(0, parseInt(row.quantite || row.quantity || row.qte || row.qty || 0));
+      var quantity = StockLedger.quantity(row.quantite || row.quantity || row.qte || row.qty || 0, true);
       var unitPrice = Math.max(0, parseFloat(row.prix_unitaire || row.unitprice || row.prix || row.price || 0));
-      var qteRecue = Math.max(0, parseInt(row.qte_recue || row.receivedqty || row.qte_reçue || row.received || 0));
+    const receivedValue = row.qte_recue || row.receivedqty || row.qte_reçue || row.received;
+    const qteRecue = receivedValue ? StockLedger.quantity(receivedValue, true) : null;
       var lotNumber = row.lot || row.lotnumber || '';
       var expiryDate = row.peremption || row.expirydate || row.expiration || '';
       var status = row.statut || row.status || 'pending';
@@ -2434,7 +2331,7 @@ function _parseImportCSV(text) {
       if (!orderMap[orderNum]) {
         orderMap[orderNum] = { orderNumber: orderNum, supplierName: supplierName, date: date, expectedDate: dateLivraison, status: isReceived ? 'received' : 'pending', note: note, items: [] };
       }
-      orderMap[orderNum].items.push({ productName: productName, quantity: quantity, unitPrice: unitPrice, receivedQty: isReceived ? (qteRecue || quantity) : qteRecue, lotNumber: lotNumber, expiryDate: expiryDate });
+      orderMap[orderNum].items.push({ productName: productName, quantity: quantity, unitPrice: unitPrice, receivedQty: isReceived ? (qteRecue ?? quantity) : (qteRecue ?? 0), lotNumber: lotNumber, expiryDate: expiryDate });
     }
     return Object.values(orderMap);
   } catch (e) { UI.toast('Erreur lecture CSV : ' + e.message, 'error'); return []; }
@@ -2468,6 +2365,8 @@ var _CSV_DELIVERY_HEADER_SYNONYMS = {
   suggestedSalePrice: ['prixpublic', 'prixdevente', 'prixvente', 'saleprice', 'pvc'],
   invoiceNumber: ['nfacture', 'numerofacture', 'invoicenumber', 'facture'],
   orderNumber: ['ncommande', 'numerocommande', 'ordernumber', 'bc'],
+  lotNumber: ['lot', 'nlot', 'ndelot', 'nolot', 'numerolot', 'numerodelot', 'lotnumber'],
+  expiryDate: ['peremption', 'dateperemption', 'datedeperemption', 'expiration', 'dateexpiration', 'datedexpiration', 'expirydate', 'expiry', 'exp'],
   date: ['datefacture', 'datelivraison', 'date'],
 };
 
@@ -2523,7 +2422,7 @@ function _parseSupplierDeliveryCSV(text) {
     if (lines.length < 2) { result.error = 'Le fichier doit contenir un en-tête et au moins une ligne de données.'; return result; }
 
     var sep = _detectCsvDelimiter(lines[0]);
-    var rawHeaders = lines[0].split(sep).map(function (h) { return h.trim().replace(/^["']|["']$/g, ''); });
+    var rawHeaders = StockLedger.csvRow(lines[0], sep);
     var headers = rawHeaders.map(_normalizeHeaderKey);
     var cols = _resolveCsvColumns(headers);
 
@@ -2533,17 +2432,22 @@ function _parseSupplierDeliveryCSV(text) {
     }
 
     for (var i = 1; i < lines.length; i++) {
-      var cells = lines[i].split(sep).map(function (c) { return c.trim().replace(/^["']|["']$/g, ''); });
-      if (cells.length < 2) continue;
+      var cells = StockLedger.csvRow(lines[i], sep);
+      if (cells.length !== rawHeaders.length) throw new Error('Colonnes incorrectes à la ligne ' + (i + 1));
       var get = function (field) { return cols[field] !== undefined ? (cells[cols[field]] || '') : ''; };
 
       var code = get('code').trim();
       var name = get('name').trim();
       if (!code && !name) continue;
 
-      var qtyDelivered = parseInt(get('qtyDelivered'), 10);
-      var qtyOrdered = parseInt(get('qtyOrdered'), 10);
-      var quantity = !isNaN(qtyDelivered) ? qtyDelivered : (!isNaN(qtyOrdered) ? qtyOrdered : NaN);
+      const raw = cols.qtyDelivered !== undefined ? get('qtyDelivered') : get('qtyOrdered');
+      if (!raw) throw new Error('Quantité manquante à la ligne ' + (i + 1));
+      const quantity = StockLedger.quantity(raw, true);
+      const rawExpiry = get('expiryDate');
+      const expiryDate = StockLedger.expiryDay(rawExpiry);
+      if (rawExpiry && !expiryDate && quantity > 0) {
+        throw new Error('Péremption invalide à la ligne ' + (i + 1) + '. Utilisez JJ/MM/AAAA ou AAAA-MM-JJ.');
+      }
       var unitPrice = parseFloat((get('unitPrice') || '').replace(',', '.'));
       var suggestedSalePrice = parseFloat((get('suggestedSalePrice') || '').replace(',', '.'));
 
@@ -2553,8 +2457,9 @@ function _parseSupplierDeliveryCSV(text) {
 
       result.rows.push({
         code: code,
+        lotNumber: get('lotNumber'), expiryDate,
         name: name || code,
-        quantity: isNaN(quantity) ? 0 : Math.max(0, quantity),
+        quantity,
         unitPrice: isNaN(unitPrice) ? 0 : Math.max(0, unitPrice),
         suggestedSalePrice: isNaN(suggestedSalePrice) ? 0 : Math.max(0, suggestedSalePrice),
       });
@@ -2569,21 +2474,12 @@ function _parseSupplierDeliveryCSV(text) {
 function _matchProductForImportRow(row, products) {
   var code = (row.code || '').trim().toUpperCase();
   if (code) {
-    var byCode = products.find(function (p) {
-      return (p.code && String(p.code).trim().toUpperCase() === code) ||
-             (p.ean && String(p.ean).trim().toUpperCase() === code) ||
-             (p.cip && String(p.cip).trim().toUpperCase() === code);
-    });
-    if (byCode) return byCode;
+    const matches = products.filter(p => [p.code, p.ean, p.cip].some(c => String(c || '').trim().toUpperCase() === code));
+    return matches.length === 1 ? matches[0] : null;
   }
-  var name = (row.name || '').trim().toLowerCase();
-  if (!name) return null;
-  var byName = products.find(function (p) { return (p.name || '').trim().toLowerCase() === name; });
-  if (byName) return byName;
-  return products.find(function (p) {
-    var pn = (p.name || '').trim().toLowerCase();
-    return pn && (pn.indexOf(name) !== -1 || name.indexOf(pn) !== -1);
-  }) || null;
+  const name = StockLedger.key(row.name);
+  const matches = products.filter(p => name && StockLedger.key(p.name) === name);
+  return matches.length === 1 ? matches[0] : null;
 }
 
 // Crée une fiche produit minimale à partir d'une ligne de facture non
@@ -2595,7 +2491,7 @@ function _matchProductForImportRow(row, products) {
 async function _quickCreateProductFromImportRow(row) {
   var salePrice = row.suggestedSalePrice > 0 ? row.suggestedSalePrice : (row.unitPrice || 0);
   var data = {
-    code: row.code || null,
+    code: row.code || 'AUTO-' + StockLedger.id(),
     name: UI.normalizeText(row.name || row.code || 'Produit importé'),
     purchasePrice: row.unitPrice || 0,
     salePrice: salePrice,
