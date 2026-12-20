@@ -1,5 +1,5 @@
 {
-  "version": "9.13.13",
+  "version": "9.13.14",
   "date": "2026-12-20",
-  "changelog": "Catalogue Produits : cartes elargies et taille des montants ajustee automatiquement a la largeur disponible, les valeurs en GNF ne sont plus tronquees (desktop et mobile). Les messages sur les references de stock sans fiche produit peuvent desormais etre masques d'un clic ; ils reapparaissent si la situation evolue. Correction du script Supabase de deblocage des postes : la fonction de synchronisation du stock refusait encore les envois (erreur 403 Poste non autorise) meme apres retrait des regles d'acces."
+  "changelog": "Gestion des Stocks : le compteur « Exp. < 90j » annonçait un chiffre bien superieur au nombre de produits reellement listes — il additionnait des lots, y compris vides ou deja perimes, alors que la liste affiche des produits encore en stock et pas encore perimes. Compteur et filtre partagent desormais la meme definition. Nouveau compteur « Deja expire », affiche uniquement s'il y a des lots perimes encore en stock. Catalogue Produits : cartes elargies et taille des montants ajustee a la largeur disponible, les valeurs en GNF ne sont plus tronquees. Les messages sur les references de stock sans fiche produit peuvent etre masques d'un clic et reapparaissent si la situation evolue."
 }
