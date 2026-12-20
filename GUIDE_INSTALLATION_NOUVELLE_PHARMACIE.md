@@ -4,6 +4,18 @@ Ce guide couvre la mise en place complète d'OrdiveX pour une nouvelle pharmacie
 de la création du projet Supabase jusqu'à la synchronisation vérifiée. Suivez les
 étapes dans l'ordre.
 
+## Quel script pour quelle pharmacie (décision du 20/12/2026)
+
+Exécuter d'abord `supabase_diagnostic_synchronisation_9_13_8.sql` (lecture seule) sur le projet, puis choisir selon le résultat :
+
+| Résultat du diagnostic | Script à exécuter | Pourquoi |
+|---|---|---|
+| `controle_actif = true` | [supabase_desactiver_controle_poste.sql](./supabase_desactiver_controle_poste.sql) | Des postes sont bloqués (« Poste non autorisé », erreur 403). La fonction de stock est déjà là ; seul le verrouillage est retiré. |
+| `controle_actif = false` **et** `fonction_stock_presente = false` | [supabase_activer_stock_sans_blocage.sql](./supabase_activer_stock_sans_blocage.sql) | Sans la fonction `ordivex_stock_apply`, l'application ne peut pas envoyer le stock : chaque vente ou entrée reste en file locale. Ce script l'installe **sans** verrouillage de poste. |
+| `controle_actif = false` **et** `fonction_stock_presente = true` | Rien | État correct : le stock part, aucun poste n'est bloqué. |
+
+Le mode `preparation` de `supabase_mise_a_jour_pharmacie_existante_9_13_8.sql` n'installe **pas** la fonction de stock (il sort avant). Ne jamais basculer ce fichier en `activation` : cela rétablirait le blocage des postes.
+
 ## Choisir le fichier SQL pour le projet de la pharmacie
 
 | Situation | Fichier à exécuter en entier dans le SQL Editor | Effet |
