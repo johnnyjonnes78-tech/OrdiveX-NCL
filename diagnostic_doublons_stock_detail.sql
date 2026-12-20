@@ -47,6 +47,12 @@ SELECT
   CASE
     WHEN t.nb_lignes_courantes = 1 THEN
       'CLAIR — garder la ligne_courante (celle que les caisses ecrivent), supprimer l autre'
+    -- Lots à zéro alors qu'une ligne porte des unités : garder la ligne à zéro
+    -- ferait disparaître ces unités. La résolution refuse ce cas, le
+    -- diagnostic doit l'annoncer pareil.
+    WHEN t.nb_lignes_courantes = 0 AND t.total_lots = 0
+         AND max(l.quantity) FILTER (WHERE l.quantity IS DISTINCT FROM t.total_lots) > 0 THEN
+      'A DECIDER — lots a zero mais une ligne porte des unites : les conserver et creer un lot, ou compter'
     WHEN t.nb_lignes_courantes = 0 AND t.nb_lots > 0
          AND count(*) FILTER (WHERE l.quantity IS NOT DISTINCT FROM t.total_lots) = 1 THEN
       'CLAIR — aucune ligne courante, garder celle egale au total des lots'

@@ -25,14 +25,9 @@ BEGIN;
 SET LOCAL lock_timeout = '3s';
 
 -- Garde-fou : un index unique sur stock("productId") est indispensable à la
--- fonction (sans lui elle lirait silencieusement l'une des deux lignes au
--- hasard). Il échouerait sur une pharmacie ayant deux soldes pour un même
+-- fonction. Il échouerait sur une pharmacie ayant deux soldes pour un même
 -- produit, en laissant un message technique. On s'arrête ici avec une
--- consigne exploitable, sans rien avoir modifié.
---
--- L'écran « Corriger les écarts » ne traite PAS ce cas : il signale les
--- doublons mais les classe en vérification manuelle, car choisir la bonne
--- ligne est une décision métier (les deux quantités ne s'additionnent jamais).
+-- consigne claire, sans rien avoir modifié.
 DO $doublons$
 DECLARE n bigint;
 BEGIN
@@ -41,7 +36,7 @@ BEGIN
     GROUP BY "productId" HAVING count(*) > 1
   ) d;
   IF n > 0 THEN
-    RAISE EXCEPTION 'ARRET : % produit(s) ont plusieurs lignes de stock. Exécutez diagnostic_doublons_stock.sql (lecture seule) pour voir lesquels et comment les traiter, puis relancez ce script. Aucune modification effectuée.', n;
+    RAISE EXCEPTION 'ARRET : % produit(s) ont plusieurs lignes de stock. Ouvrez Gestion des Stocks puis « Corriger les écarts » sur ces produits avant de relancer ce script. Aucune modification effectuée.', n;
   END IF;
 END;
 $doublons$;
@@ -101,6 +96,19 @@ ALTER TABLE public."saleItems"
   ADD COLUMN IF NOT EXISTS "lotNumber" text;
 ALTER TABLE public.sales ADD COLUMN IF NOT EXISTS "paymentDetails" jsonb;
 
+-- ── Tables d'inventaire ──
+-- Créées d'abord : une pharmacie installée avant ces fonctionnalités ne les a
+-- pas du tout, et les ALTER ci-dessous échoueraient sur une table absente.
+CREATE TABLE IF NOT EXISTS public.inventories (
+  id bigint PRIMARY KEY, date text, "userId" bigint, status text, notes text,
+  "updatedAt" bigint, "createdAt" bigint
+);
+CREATE TABLE IF NOT EXISTS public."inventoryAdjustments" (
+  id bigint PRIMARY KEY, "inventoryId" bigint, "productId" bigint, "lotId" bigint,
+  "expectedQty" integer, "countedQty" integer, difference integer, date text,
+  "userId" bigint, notes text, "updatedAt" bigint, "createdAt" bigint
+);
+
 -- Les inventaires sont enregistrés en même temps que leurs ajustements.
 -- Le schéma historique ne comportait pas le détail saisi à la caisse.
 ALTER TABLE public.inventories
@@ -118,18 +126,8 @@ ALTER TABLE public."inventoryAdjustments"
   ADD COLUMN IF NOT EXISTS gap integer,
   ADD COLUMN IF NOT EXISTS reason text;
 
--- ── Tables d'inventaire, créées si l'ancienne pharmacie ne les a pas ──
--- Accès ouvert comme le reste du schéma historique (règle permissive),
--- sans filtre par poste.
-CREATE TABLE IF NOT EXISTS public.inventories (
-  id bigint PRIMARY KEY, date text, "userId" bigint, status text, notes text,
-  "updatedAt" bigint, "createdAt" bigint
-);
-CREATE TABLE IF NOT EXISTS public."inventoryAdjustments" (
-  id bigint PRIMARY KEY, "inventoryId" bigint, "productId" bigint, "lotId" bigint,
-  "expectedQty" integer, "countedQty" integer, difference integer, date text,
-  "userId" bigint, notes text, "updatedAt" bigint, "createdAt" bigint
-);
+-- Accès aux tables d'inventaire : ouvert comme le reste du schéma historique
+-- (règle permissive), sans filtre par poste.
 DO $inventaires$
 DECLARE cible text;
 BEGIN
