@@ -121,6 +121,7 @@ async function renderStock(container) {
         ${Auth.can('po_receive') || Auth.can('stock_adjust') ? `<button class="btn btn-primary" onclick="renderStockEntry()"><i data-lucide="plus"></i> Entrée Stock</button>` : ''}
         <button class="btn btn-secondary" onclick="bulkRepairStockLots()">Vérifier les écarts</button>
         ${Auth.can('stock_adjust') ? '<button type="button" class="btn btn-secondary" onclick="StockRepair.open(this)"><i data-lucide="list-checks"></i> Corriger les écarts</button>' : ''}
+        ${DB.AppState.currentUser?.role === 'admin' && Auth.can('stock_adjust') ? '<button type="button" class="btn btn-danger" onclick="StockBulkFix.open(this)"><i data-lucide="wand-2"></i> Tout corriger en une fois</button>' : ''}
         ${reserveLotsCount > 0 && (Auth.can('stock_adjust') || DB.AppState.currentUser?.role === 'admin') ? `<button class="btn btn-secondary" onclick="bulkTransferAllToRayon()"><i data-lucide="arrow-right-left"></i> Transférer tout vers le rayon (${reserveLotsCount})</button>` : ''}
       </div>
     </div>

@@ -183,6 +183,29 @@ const StockLedger = (() => {
         initial.set(pid, count);
         return newLot(pid, count, data);
       }
+      // Complète les lots pour qu'ils justifient exactement le solde déjà
+      // enregistré, SANS toucher à ce solde. Contrepartie de reconcile() :
+      // reconcile aligne le solde sur les lots et fait donc disparaître les
+      // unités que les lots ne couvrent pas ; completeLots conserve les unités
+      // comptées et crée le lot qui leur manquait. C'est ce que choisit le
+      // traitement global quand la pharmacie refuse de perdre son inventaire.
+      // Même mécanique que regularizeOrphan : initial.set() déclare le total
+      // des lots d'avant comme valant déjà le solde, afin que finish()
+      // constate une variation nulle des deux côtés.
+      function completeLots(pid, count, details) {
+        if (!review || !Auth.can('stock_adjust') || DB.AppState.currentUser?.role !== 'admin' ||
+            !details?.note?.trim()) throw conflict();
+        const list = lots.get(pid);
+        const before = originalBalances.get(pid);
+        const lotSum = initial.get(pid);
+        const n = quantity(count);
+        if (!list.length || !stocks.get(pid) || balance(pid) !== before ||
+            lotSum + n !== before || list.some(l => !physical(l) && l.quantity !== 0)) throw conflict();
+        initial.set(pid, before);
+        return newLot(pid, n, {
+          lotNumber: 'REGUL-' + today(), expiryDate: null, location: 'rayon', ...(details.lot || {})
+        });
+      }
       function newLot(pid, count, data) {
         const lot = add('lots', {
           lotNumber: '', status: 'active', location: 'rayon', receiptDate: today(),
@@ -272,7 +295,7 @@ const StockLedger = (() => {
         }
         if (review) review.verify({products,stocks,lots,project});
         result = build({ get, add, put, product, balance, receive, withdraw, adjust, reconcile, claimOrphan, movement,
-          lots: pid => lots.get(pid), saveLot, newLot, regularizeOrphan });
+          lots: pid => lots.get(pid), saveLot, newLot, regularizeOrphan, completeLots });
         if (result?.then) throw new Error('Une opération de stock doit être synchrone.');
         for (const pid of ids) {
           const list = lots.get(pid);

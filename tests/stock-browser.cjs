@@ -22,6 +22,8 @@ if (process.argv.includes('--queue')) {
   scripts.splice(3,scripts.length-3,'js/auth.js','js/pages/settings.js','js/pages/onboarding.js','tests/employee-browser.js');
 } else if (process.argv.includes('--repair')) {
   scripts.splice(3,scripts.length-3,'js/stock-repair.js','js/ui.js','tests/stock-repair.js');
+} else if (process.argv.includes('--bulkfix')) {
+  scripts.splice(3,scripts.length-3,'js/stock-bulk-fix.js','tests/stock-bulk-fix.js');
 } else if (crash) scripts.push('tests/stock-restore-crash.js');
 else if (process.argv.includes('--backup')) scripts.push('js/pages/settings.js','tests/stock-backup.js');
 else scripts.push('tests/stock-tests.js');
