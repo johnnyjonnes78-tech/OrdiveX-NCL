@@ -112,6 +112,29 @@ const UI = {
     return `<span class="badge badge-success">${displayStr}</span>${mismatchIcon}`;
   },
 
+  // Bandeau d'information que l'utilisateur peut masquer. Le choix est retenu
+  // par appareil ET lié à `signature` (un résumé de la situation signalée) :
+  // si la situation évolue, la signature change et le message réapparaît. Une
+  // anomalie qui s'aggrave n'est donc jamais masquée définitivement.
+  noticeDismissed(key, signature) {
+    try { return localStorage.getItem('ordivex_notice_' + key) === String(signature); }
+    catch (e) { return false; }
+  },
+
+  dismissNotice(key, signature, elementId) {
+    try { localStorage.setItem('ordivex_notice_' + key, String(signature)); } catch (e) { /* mode privé */ }
+    document.getElementById(elementId)?.remove();
+  },
+
+  // Bouton « masquer » homogène pour ces bandeaux. stopPropagation est requis
+  // quand le bouton est placé dans un <summary> : sans lui le clic replierait
+  // aussi le bloc <details> qui l'entoure.
+  noticeCloseButton(key, signature, elementId) {
+    return `<button type="button" class="btn btn-xs btn-ghost" style="float:right;margin-left:12px"
+      title="Masquer ce message" aria-label="Masquer ce message"
+      onclick="event.preventDefault();event.stopPropagation();UI.dismissNotice('${key}', '${signature}', '${elementId}')">✕</button>`;
+  },
+
   toast(message, type = 'info', duration = 3500) {
     const container = document.getElementById('toast-container') || (() => {
       const c = document.createElement('div');

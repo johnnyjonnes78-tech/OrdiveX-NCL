@@ -30,7 +30,10 @@ const html = '<!doctype html><meta charset=utf-8><body><div id="app-content"></d
   'window.Router={register(){},navigate(){},onLeave(){}};window.Auth={can(){return true}};' +
   'window.NM={notifyMutation(){},requestSync(){},isOnline(){return false}};' +
   'window.UI={toast(msg,type){if(type==="error") console.log(msg)},confirm:async()=>true,' +
-  'normalizeText:s=>s,closeModal(){},showLoader(){},hideLoader(){},daysUntilExpiry:d=>d?Math.ceil((Date.parse(d)-Date.now())/86400000):null};' +
+  'normalizeText:s=>s,closeModal(){},showLoader(){},hideLoader(){},daysUntilExpiry:d=>d?Math.ceil((Date.parse(d)-Date.now())/86400000):null,' +
+  // Bandeaux masquables : jamais masqués ici, pour que les tests voient
+  // toujours le diagnostic des références sans fiche (voir js/ui.js).
+  'noticeDismissed:()=>false,dismissNotice(){},noticeCloseButton:()=>""};' +
   '</script>' + scripts.map(s => '<script src="/' + s + '"></script>').join('');
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'ordivex-test-'));
 let child;

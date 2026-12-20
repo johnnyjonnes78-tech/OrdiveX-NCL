@@ -20,6 +20,30 @@
 BEGIN;
 SET LOCAL lock_timeout = '2s';
 
+-- 1) Neutraliser le point de contrôle unique.
+--    INDISPENSABLE : la fonction ordivex_stock_apply (RPC de synchronisation du
+--    stock) porte sa PROPRE vérification interne
+--    « IF NOT ordivex_private.terminal_allowed() THEN RAISE EXCEPTION 'Poste
+--    non autorisé' », totalement indépendante des politiques RLS. Retirer les
+--    politiques ci-dessous ne suffit donc pas : sans cette redéfinition, la
+--    synchronisation du stock continue de renvoyer HTTP 403 et les opérations
+--    restent bloquées en file. La même fonction garde aussi la politique
+--    ordivex_receipt sur ordivex_private.stock_operations.
+--    Tout le reste de ordivex_stock_apply (atomicité, contrôle des soldes,
+--    des lots et de l'historique) est conservé intact.
+DO $allow$
+BEGIN
+  IF to_regprocedure('ordivex_private.terminal_allowed()') IS NOT NULL THEN
+    EXECUTE $fn$
+      CREATE OR REPLACE FUNCTION ordivex_private.terminal_allowed()
+      RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path = ''
+      AS $allowed$ SELECT true $allowed$;
+    $fn$;
+  END IF;
+END;
+$allow$;
+
+-- 2) Retirer les politiques RESTRICTIVE ajoutées par l'activation.
 DO $revert$
 DECLARE
   name text;
@@ -59,9 +83,15 @@ $revert$;
 
 NOTIFY pgrst, 'reload schema';
 
--- Vérification : doit renvoyer controle_actif = false désormais (NULL si la
--- fonction de diagnostic elle-même n'existe pas sur ce projet).
-SELECT CASE WHEN to_regprocedure('public.ordivex_terminal_status()') IS NOT NULL
-  THEN (public.ordivex_terminal_status()->>'enforced')::boolean END AS controle_actif_apres;
+-- Vérification. Les trois colonnes doivent valoir false : plus aucun blocage,
+-- ni par politique (controle_actif), ni par la fonction de stock
+-- (blocage_rpc_stock). La RPC reste présente et continue de valider les
+-- quantités — seule sa vérification de poste est neutralisée.
+SELECT
+  CASE WHEN to_regprocedure('public.ordivex_terminal_status()') IS NOT NULL
+    THEN (public.ordivex_terminal_status()->>'enforced')::boolean END AS controle_actif,
+  CASE WHEN to_regprocedure('ordivex_private.terminal_allowed()') IS NOT NULL
+    THEN NOT ordivex_private.terminal_allowed() END AS blocage_rpc_stock,
+  to_regprocedure('public.ordivex_stock_apply(jsonb)') IS NOT NULL AS fonction_stock_conservee;
 
 COMMIT;

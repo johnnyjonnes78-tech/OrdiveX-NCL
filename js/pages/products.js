@@ -86,10 +86,18 @@ async function renderProducts(container) {
         ${Auth.can('products_create') ? `<button class="btn btn-primary" onclick="showAddProduct()"><i data-lucide="plus"></i> Nouveau Produit</button>` : ''}
       </div>
     </div>
-    ${missing ? `<p style="color:var(--danger)">${missing} référence(s) de stock sans fiche. Consultez « Vérifier les écarts » dans la gestion des stocks avant de recréer un produit.</p>` : ''}
+    ${missing && !UI.noticeDismissed('orphans-products', missing) ? `
+      <p id="prod-orphan-notice" style="color:var(--danger)">
+        ${UI.noticeCloseButton('orphans-products', missing, 'prod-orphan-notice')}
+        ${missing} référence(s) de stock sans fiche. Consultez « Vérifier les écarts » dans la gestion des stocks avant de recréer un produit.
+      </p>` : ''}
 
     <!-- Dashboard Inventaire KPIs -->
-    <div class="kpi-grid" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); margin-bottom: 16px;">
+    <!-- 230px (au lieu de 160px) : cette page affiche les montants les plus
+         longs de l'application (valorisation du stock, qui atteint le milliard
+         de GNF). Des colonnes plus larges laissent la valeur s'afficher en
+         grand ; une carte de moins par ligne passe simplement à la suivante. -->
+    <div class="kpi-grid" style="grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); margin-bottom: 16px;">
       ${Auth.can('products_view_purchase_price') ? `<div class="kpi-card">
         <div class="kpi-icon" style="background:rgba(46,134,193,0.1);color:#2E86C1"><i data-lucide="package"></i></div>
         <div class="kpi-info"><div class="kpi-value">${UI.formatCurrency(valAchat)}</div><div class="kpi-label">Valeur Stock (Achat)</div></div>

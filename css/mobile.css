@@ -318,7 +318,9 @@ img, canvas, video, iframe {
   }
 
   .kpi-value {
-    font-size: var(--font-size-kpi-value) !important;
+    /* Taille de référence conservée comme maximum ; la valeur ne se réduit
+       que lorsque la carte est trop étroite pour afficher le montant entier. */
+    font-size: clamp(12px, 10.5cqi, var(--font-size-kpi-value)) !important;
     letter-spacing: -0.3px;
   }
 

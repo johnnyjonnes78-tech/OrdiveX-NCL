@@ -702,13 +702,35 @@ a {
 
 .kpi-icon {
   font-size: 32px;
+  flex-shrink: 0;
+}
+
+/* Sans min-width:0, ce bloc texte garde la largeur de son contenu (règle par
+   défaut des enfants flex) : un montant long déborde la carte ou se fait
+   couper dès que la grille est serrée. container-type permet en plus de
+   dimensionner la valeur sur la largeur réelle de la carte, pas de l'écran. */
+.kpi-info {
+  min-width: 0;
+  /* width:100% est requis par container-type : en colonne sur mobile la carte
+     est en align-items:flex-start, la largeur dépendrait alors du contenu —
+     or un conteneur de requête ne peut pas se dimensionner sur son contenu.
+     Sans effet sur la disposition en ligne (flex-basis:0 de flex:1 prime). */
+  width: 100%;
+  flex: 1;
+  container-type: inline-size;
 }
 
 .kpi-value {
   font-size: 22px;
+  /* Les montants en GNF atteignent facilement « 1 234 567 890 GNF ». La taille
+     suit la largeur disponible pour rester lisible dans une carte étroite ;
+     la 1re déclaration sert de repli si les requêtes de conteneur manquent. */
+  font-size: clamp(13px, 10.5cqi, 22px);
   font-weight: 700;
   color: var(--text);
   letter-spacing: -0.5px;
+  /* Dernier recours : passer à la ligne plutôt que rogner le montant. */
+  overflow-wrap: anywhere;
 }
 
 .kpi-label {
@@ -10954,7 +10976,9 @@ body:has(#onboarding-container) #support-chat-fab {
   }
 
   .kpi-value {
-    font-size: 18px !important;
+    /* Même principe qu'en pleine largeur : 18px reste le maximum, la valeur
+       ne rétrécit que si la carte est trop étroite pour le montant. */
+    font-size: clamp(12px, 10.5cqi, 18px) !important;
   }
 
   /* Charts en colonne */

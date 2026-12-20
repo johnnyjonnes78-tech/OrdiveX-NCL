@@ -19,6 +19,12 @@ function stockDiagnostics(products, stocks, lots) {
   mount.dataset.count = rows.length;
   if (!rows.length) { mount.replaceChildren(); return; }
   const count = rows.reduce((n, r) => n + r.units, 0);
+  // Masquable une fois lu (cas courant : des médicaments viennent d'être
+  // supprimés, les soldes orphelins sont donc attendus). La signature inclut
+  // le nombre de références ET d'unités : toute évolution réaffiche le bloc.
+  // dataset.count reste renseigné ci-dessus pour les autres écrans.
+  const noticeKey = 'orphans-stock', noticeSig = rows.length + '-' + count;
+  if (UI.noticeDismissed(noticeKey, noticeSig)) { mount.replaceChildren(); return; }
   const numericId = row => Number.isSafeInteger(row.productId) ? row.productId : 'Inconnu';
   // Réservé aux cas les plus simples (un seul solde, pas de doublon) — les
   // références avec plusieurs soldes ou une anomalie numérique nécessitent une
@@ -35,15 +41,17 @@ function stockDiagnostics(products, stocks, lots) {
     '<td>' + (anomalyText(row) || (canClaim(row) ? `<button type="button" class="btn btn-xs btn-danger" onclick="showClaimOrphanStock(${row.productId})">Créer la fiche</button>` : '')) + '</td></tr>';
   mount.innerHTML = `
     <details class="card" style="padding:12px;margin-bottom:12px" ${wasOpen ? 'open' : ''}>
-      <summary style="cursor:pointer;color:var(--danger)"><strong>${rows.length} référence(s) sans fiche produit · ${count} unités dans les soldes</strong></summary>
+      <summary style="cursor:pointer;color:var(--danger)">${UI.noticeCloseButton(noticeKey, noticeSig, 'stock-unlinked')}<strong>${rows.length} référence(s) sans fiche produit · ${count} unités dans les soldes</strong></summary>
       <p>Ces lignes restent conservées à part. Vérifiez la synchronisation, les justificatifs de réception et le comptage avant toute régularisation. Les deux colonnes de quantités ne s’additionnent pas.</p>
       ${rows.length > 25 ? '<p>Les 25 premières références sont affichées par quantité décroissante.</p>' : ''}
-      ${Auth.can('stock_export') ? '<button type="button" class="btn btn-secondary">Exporter toutes les références sans fiche (CSV)</button>' : ''}
+      ${Auth.can('stock_export') ? '<button type="button" id="stock-unlinked-export" class="btn btn-secondary">Exporter toutes les références sans fiche (CSV)</button>' : ''}
       <div style="overflow:auto"><table><thead><tr>${[...titles.slice(0,-1), 'Anomalie / Action'].map(t => '<th>' + t + '</th>').join('')}</tr></thead>
       <tbody>${rows.slice(0,25).map(rowHTML).join('')}</tbody></table></div>
     </details>`;
   if (window.lucide) lucide.createIcons();
-  mount.querySelector('button')?.addEventListener('click', () => {
+  // Cible explicite : ce bloc contient aussi le bouton de fermeture et les
+  // boutons « Créer la fiche », qu'un querySelector('button') attraperait.
+  mount.querySelector('#stock-unlinked-export')?.addEventListener('click', () => {
     if (!Auth.can('stock_export')) return;
     const csv = [titles, ...rows.map(values)].map(cells => cells.join(';')).join('\r\n');
     const url = URL.createObjectURL(new Blob(['\uFEFF', csv], {type:'text/csv;charset=utf-8'}));
