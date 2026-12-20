@@ -875,14 +875,35 @@ async function configureSupabase(url, key) {
       }
       // Une ancienne base sans adresse n'a aucune preuve de rattachement,
       // y compris si la file d'opérations est vide. Lire uniquement les clés.
-      let remaining = stores.length;
-      for (const name of stores) {
+      const metier = stores.filter(name => name !== 'syncQueue');
+      let remaining = metier.length + 1;
+      const termine = () => { if (--remaining === 0) save(); };
+      for (const name of metier) {
         const first = tx.objectStore(name).openKeyCursor();
         first.onsuccess = () => {
           if (first.result) return refuse('Cette caisse contient déjà des données locales sans projet associé.');
-          if (--remaining === 0) save();
+          termine();
         };
       }
+      // La file d'attente demande un examen ligne par ligne : la simple
+      // ouverture de l'application y dépose des marqueurs « SYNC_STORE »
+      // (voir network-manager), créés par l'enregistrement des réglages par
+      // défaut. Ils ne portent aucune donnée de pharmacie et sont recréés à
+      // chaque démarrage. Les compter revenait à refuser tout lien de
+      // configuration dès lors que l'application avait été ouverte une fois
+      // avant de le coller — ce qui empêchait l'installation sur un appareil
+      // pourtant neuf. Seul le vrai travail en attente doit bloquer : une
+      // opération de stock ou une suppression, qui elles appartiennent
+      // réellement à une pharmacie.
+      const file = tx.objectStore('syncQueue').openCursor();
+      file.onsuccess = () => {
+        const curseur = file.result;
+        if (!curseur) return termine();
+        if (curseur.value?.type !== 'SYNC_STORE') {
+          return refuse('Cette caisse a des opérations en attente d’envoi vers une autre pharmacie.');
+        }
+        curseur.continue();
+      };
     };
   });
   if (changed) {

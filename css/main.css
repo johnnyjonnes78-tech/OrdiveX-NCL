@@ -2631,8 +2631,10 @@ textarea.form-control {
 .modal-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.5);
-  z-index: 1000;
+  z-index: 2500; /* au-dessus de #app-sidebar (2000), sinon le sidebar
+                    recouvre le bord gauche des formulaires centres : sur un
+                    ecran de caisse 1024px, .modal-large (820px) est centre a
+                    102px alors que le sidebar en occupe 240. */
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2732,7 +2734,8 @@ textarea.form-control {
   position: fixed;
   bottom: 20px;
   right: 20px;
-  z-index: 2000;
+  z-index: 2600; /* au-dessus des modaux : les confirmations d enregistrement
+                    s affichent pendant qu un formulaire est encore ouvert. */
   display: flex;
   flex-direction: column;
   gap: 8px;
