@@ -1,5 +1,5 @@
 {
-  "version": "9.13.12",
+  "version": "9.13.13",
   "date": "2026-12-20",
-  "changelog": "Connexion et synchronisation ne sont plus jamais bloquees par le controle de poste (aucun appareil legitime ne doit etre refuse). Quatre boutons de correction de stock ajoutes dans Gestion des Stocks : ecart solde/lots, stock sans lot, stock orphelin sans fiche produit, lot a quantite invalide - chacun reserve a l'administrateur, trace et justifie. L'installation Supabase d'une pharmacie neuve n'active plus le registre de postes par defaut."
+  "changelog": "Catalogue Produits : cartes elargies et taille des montants ajustee automatiquement a la largeur disponible, les valeurs en GNF ne sont plus tronquees (desktop et mobile). Les messages sur les references de stock sans fiche produit peuvent desormais etre masques d'un clic ; ils reapparaissent si la situation evolue. Correction du script Supabase de deblocage des postes : la fonction de synchronisation du stock refusait encore les envois (erreur 403 Poste non autorise) meme apres retrait des regles d'acces."
 }
