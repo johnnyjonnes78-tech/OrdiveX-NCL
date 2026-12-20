@@ -41,7 +41,7 @@ const StockLedger = (() => {
 
   // "records" liste les documents liés à relire sous verrou (facture, vente...).
   // Le constructeur synchrone peut calculer plusieurs mouvements du même produit.
-  async function commit(productIds, build, { records = [], stores = [] } = {}) {
+  async function commit(productIds, build, { records = [], stores = [], review = null } = {}) {
     if (_restoreInProgress) throw new Error('Restauration en cours. Attendez sa fin avant de saisir du stock.');
     const ids = [...new Set(productIds)];
     if (ids.some(v => !Number.isSafeInteger(v) || v <= 0)) throw new Error('Identifiant médicament invalide.');
@@ -214,6 +214,42 @@ const StockLedger = (() => {
         movement(pid, -n, { lotNumber: allocations[0]?.lotNumber, ...info });
         return allocations;
       }
+      // Une régularisation ne reçoit aucun médicament. On ne change ni
+      // les quantités, ni le statut, ni l'emplacement des lots existants.
+      function reconcile(pid, target, details) {
+        if (!review || !Auth.can('stock_adjust') || DB.AppState.currentUser?.role !== 'admin' ||
+            !stocks.has(pid) || !stocks.get(pid) || !details?.note?.trim()) throw conflict();
+        const before = balance(pid);
+        const list = lots.get(pid);
+        const total = initial.get(pid);
+        if (!list.length || target !== total || target === before ||
+            target < (stocks.get(pid).reservedQuantity || 0) ||
+            list.some(l=>!physical(l) && l.quantity!==0)) throw conflict();
+        absolute.add(pid);
+        initial.set(pid,before);
+        movement(pid,target-before,{ type:'ADJUSTMENT',subType:'STOCK_RECONCILIATION',
+          reference:operationId, note:details.note });
+      }
+      // Attribue une fiche produit à un ancien solde/lot orphelin (stock ou
+      // lots sans aucune fiche correspondante). Ne touche ni le solde ni les
+      // lots existants — crée uniquement la fiche manquante, sur l'identifiant
+      // déjà porté par ces lignes. add('products', ...) refuse volontairement
+      // ce cas précis (identifiant déjà associé à du stock) : c'est cette
+      // fonction, réservée et tracée, qui doit être utilisée à la place.
+      function claimOrphan(pid, name, count, details) {
+        if (!review || !Auth.can('stock_adjust') || DB.AppState.currentUser?.role !== 'admin' ||
+            products.get(pid) || !String(name || '').trim() || !details?.note?.trim()) throw conflict();
+        const stock = stocks.get(pid);
+        const list = lots.get(pid);
+        if (!stock && !list.length) throw conflict();
+        if ((stock?.quantity ?? null) !== count) throw conflict();
+        const row = write('products', 'add', {
+          id: pid, name: String(name).trim(), status: 'active', requiresPrescription: false,
+          minStock: 10, salePrice: 0, purchasePrice: 0, unit: 'boîte',
+        });
+        products.set(pid, row);
+        return row;
+      }
       function adjust(pid, expected, target, info) {
         absolute.add(pid);
         if (balance(pid) !== expected) throw conflict();
@@ -234,7 +270,8 @@ const StockLedger = (() => {
           }
           initial.set(pid, list.filter(physical).reduce((s, l) => s + quantity(l.quantity, true), 0));
         }
-        result = build({ get, add, put, product, balance, receive, withdraw, adjust, movement,
+        if (review) review.verify({products,stocks,lots,project});
+        result = build({ get, add, put, product, balance, receive, withdraw, adjust, reconcile, claimOrphan, movement,
           lots: pid => lots.get(pid), saveLot, newLot, regularizeOrphan });
         if (result?.then) throw new Error('Une opération de stock doit être synchrone.');
         for (const pid of ids) {
@@ -244,6 +281,12 @@ const StockLedger = (() => {
           const oldTotal = initial.get(pid);
           const before = originalBalances.get(pid);
           if (total - oldTotal !== (stocks.get(pid)?.quantity || 0) - before) throw conflict();
+          // Une opération ordinaire sur un ancien écart serait refusée
+          // au serveur et bloquerait toutes les opérations suivantes.
+          if (total !== (stocks.get(pid)?.quantity ?? 0) &&
+              (changes.has('stock:'+stocks.get(pid)?.id) || list.some(l=>changes.has('lots:'+l.id)))) {
+            throw new Error('Solde et lots différents. Ouvrez Corriger les écarts avant de modifier ce produit.');
+          }
         }
         if (changes.size) {
           store('syncQueue').add({
@@ -260,6 +303,12 @@ const StockLedger = (() => {
         read(store('settings').get('supabase_url'), settings => {
           project = String(settings?.value || '').trim().replace(/\/+$/, '');
         });
+        if (review) {
+          read(store('syncQueue').getAll(), rows=>review.checkQueue(rows));
+          read(store('settings').getAll(), rows=>review.checkScope(rows));
+          for (const pid of ids) read(store('movements').index('productId').getAll(pid),
+            rows=>review.checkHistory(pid,rows));
+        }
         read(store('syncQueue').index('status').openKeyCursor('stock_pending', 'prev'), cursor => {
           sequence = Math.max(Date.now(), cursor ? Number(cursor.primaryKey.slice(6)) + 1 : 1);
           if (!Number.isSafeInteger(sequence)) throw new Error('File de stock illisible.');
@@ -297,6 +346,13 @@ const StockLedger = (() => {
     return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === day ? day : '';
   }
 
+  function sellable(lot) {
+    if (!onShelf(lot) || !Number.isSafeInteger(lot.quantity) || lot.quantity<=0) return false;
+    if (!lot.expiryDate) return true;
+    const day = expiryDay(lot.expiryDate);
+    const now = new Date();
+    return !!day && day > new Date(now.getTime()-now.getTimezoneOffset()*60000).toISOString().slice(0,10);
+  }
   function nextExpiry(lots) {
     let next = null;
     for (const lot of lots) {
@@ -347,20 +403,28 @@ const StockLedger = (() => {
       const stock = stocks.get(product.id);
       const history = groups.get(product.id) || [];
       const list = history.filter(physical);
-      let qtyRayon = 0, qtyReserve = 0, blocked = 0;
+      let qtyRayon = 0, qtyReserve = 0, blocked = 0, recalled = 0, available = 0;
+      const invalid = history.some(l=>!Number.isSafeInteger(l.quantity) || l.quantity<0 || (!physical(l) && l.quantity>0));
       for (const lot of list) {
-        if (lot.status !== 'active') blocked += lot.quantity;
+        if (!Number.isSafeInteger(lot.quantity) || lot.quantity<0) continue;
+        if (lot.status === 'blocked') blocked += lot.quantity;
+        else if (lot.status === 'recalled') recalled += lot.quantity;
         else if (lot.location === 'reserve') qtyReserve += lot.quantity;
-        else qtyRayon += lot.quantity;
+        else {
+          qtyRayon += lot.quantity;
+          if (sellable(lot)) available += lot.quantity;
+        }
       }
-      const lotSum = qtyRayon + qtyReserve + blocked;
+      const lotSum = qtyRayon + qtyReserve + blocked + recalled;
       const currentStock = stock?.quantity ?? null;
       const syncConflict = !!(product._stockConflict || stock?._stockConflict || history.some(l => l._stockConflict));
       const uninitialized = !stock && !history.length && !syncConflict;
-      const stockMismatch = syncConflict || (!uninitialized && (!Number.isSafeInteger(currentStock) || currentStock < 0)) ||
+      const stockMismatch = syncConflict || invalid || (!uninitialized && (!Number.isSafeInteger(currentStock) || currentStock < 0)) ||
         (history.length > 0 && currentStock !== lotSum);
       const matchesRupture = !stockMismatch && (currentStock === 0 || uninitialized);
-      return { confirmedZero: matchesRupture && !uninitialized, currentStock, qtyRayon, qtyReserve, blocked, lotSum, stockMismatch, syncConflict, uninitialized,
+      const isolated = !syncConflict && !invalid && blocked+recalled>0 && currentStock===qtyRayon+qtyReserve;
+      const noLot = currentStock>0 && !list.length;
+      return { confirmedZero: matchesRupture && !uninitialized, currentStock, qtyRayon, qtyReserve, blocked, recalled, available, isolated, noLot, invalid, lotSum, stockMismatch, syncConflict, uninitialized,
         matchesRupture, waiting: stock?._stockConflict === 'waiting', reservedQty: stock?.reservedQuantity || 0,
         lots: list, nextLotExpiry: nextExpiry(list)?.date || '' };
     };
@@ -451,7 +515,41 @@ const StockLedger = (() => {
     ctx.movement(pid, amount, { ...info, lotNumber: item.lotNumber });
   }
 
+  // Un lot dont la quantité est NaN/négative empêche commit() de démarrer sur
+  // ce produit : finish() calcule la somme des lots physiques AVANT même
+  // d'appeler build(), et quantity() refuse toute valeur non entière ou
+  // négative — aucune réparation normale (reconcile, adjust...) n'est donc
+  // possible tant que ce lot précis n'est pas corrigé. Transaction dédiée et
+  // minimale, hors du pipeline commit/build : elle ne touche que CE lot, après
+  // re-vérification qu'il est toujours invalide au moment de l'écriture.
+  async function fixInvalidLot(lotId, newQuantity, note) {
+    if (!Auth.can('stock_adjust') || DB.AppState.currentUser?.role !== 'admin' || !String(note || '').trim()) {
+      throw new Error('Droit d\'ajustement de stock (administrateur) et justification requis.');
+    }
+    const n = quantity(newQuantity, true);
+    const database = db || await DB.initDB();
+    return new Promise((resolve, reject) => {
+      const tx = database.transaction(['lots'], 'readwrite', { durability: 'strict' });
+      let result = null;
+      tx.oncomplete = () => result ? resolve(result) : reject(new Error('Lot déjà corrigé ou introuvable. Rechargez la page.'));
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('Correction annulée.'));
+      const req = tx.objectStore('lots').get(lotId);
+      req.onsuccess = () => {
+        const lot = req.result;
+        const wasInvalid = lot && (!Number.isSafeInteger(lot.quantity) || lot.quantity < 0 ||
+          (!physical(lot) && lot.quantity > 0));
+        if (!wasInvalid) { tx.abort(); return; }
+        const before = lot.quantity;
+        tx.objectStore('lots').put({
+          ...lot, quantity: n, _updatedAt: Math.max(Date.now(), version(lot) + 1), _synced: false,
+        });
+        result = { productId: lot.productId, before, after: n };
+      };
+    });
+  }
+
   return { commit, id, quantity, key, version, once, onShelf, physical, today, conflict,
-    csvRow, expiryDay, nextExpiry, stockIndex, unlinked, purchase, transfer, unitFactor, restock };
+    csvRow, expiryDay, sellable, nextExpiry, stockIndex, unlinked, purchase, transfer, unitFactor, restock, fixInvalidLot };
 })();
 window.StockLedger = StockLedger;

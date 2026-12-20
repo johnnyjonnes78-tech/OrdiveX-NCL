@@ -66,7 +66,7 @@ async function renderProducts(container) {
       if (info.uninitialized) uninitialized++;
     }
     return { ...p, _closestExpiry: info.nextLotExpiry, _matchesRupture: info.matchesRupture, _confirmedZero: info.confirmedZero,
-      _uninitialized: info.uninitialized, _stockMismatch: info.stockMismatch };
+      _uninitialized: info.uninitialized, _stockMismatch: info.stockMismatch || info.noLot, _held: info.blocked+info.recalled, _available: info.available };
   });
   const profit = valVente - valAchat;
 
@@ -292,6 +292,7 @@ function renderProductsTable(data) {
       else if (r._stockMismatch) badges += ' <span class="badge badge-warning">Stock à vérifier</span>';
       else if (r._uninitialized) badges += ' <span class="badge badge-neutral">Sans stock initial</span>';
       else if (r._matchesRupture) badges += ' <span class="badge badge-danger">Rupture</span>';
+      if (r._held) badges += ' <span class="badge badge-neutral">'+r._held+' isolé(s) · rayon hors péremption '+r._available+'</span>';
       return badges;
     }},
     { label: 'Prix Vente', render: r => `<strong>${UI.formatCurrency(r.salePrice)}</strong>` },

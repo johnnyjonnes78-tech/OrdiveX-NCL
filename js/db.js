@@ -660,32 +660,25 @@ async function terminalStatus(client) {
     employeeLogin:data.employeeLogin===true,registered:data.registered===true,employeeId:data.employeeId};
 }
 
+// Le blocage est désactivé (demande du 20/12/2026) : le contrôle de poste
+// bloquait la connexion et la synchronisation sur des appareils légitimes —
+// aucun poste ne doit plus jamais voir "Poste non autorisé" ni "Connexion
+// employé nécessaire", quel que soit l'état du registre côté serveur.
+// On continue toutefois d'achever discrètement l'enregistrement employé
+// (resumeEmployeeLogin) quand l'occasion se présente : c'est ce qui permet à
+// un employé de récupérer ses réglages propres (code PIN, permissions
+// individuelles) une fois les politiques RLS employé activées côté serveur —
+// un effet utile, distinct du blocage, qu'on ne veut pas perdre. Toute erreur
+// ici (réseau, registre absent, refus serveur) est avalée sans jamais
+// remonter : ce contrôle ne doit plus jamais empêcher une synchronisation.
 async function _checkSyncAccess(sb) {
-  let status = await terminalStatus(sb);
-  if (status.enforced && status.employeeLogin && !status.registered) {
-    const user = AppState.currentUser;
-    if (user && deferredEmployee?.user === user) {
-      await resumeEmployeeLogin(sb, status, deferredEmployee);
-      status = await terminalStatus(sb);
+  try {
+    const status = await terminalStatus(sb);
+    if (status.enforced && status.employeeLogin && !status.registered) {
+      const user = AppState.currentUser;
+      if (user && deferredEmployee?.user === user) await resumeEmployeeLogin(sb, status, deferredEmployee);
     }
-    if (!user || user !== AppState.currentUser || !status.allowed || status.employeeId !== user.id ||
-        employeeGrant?.uid !== status.uid || employeeGrant?.user !== user) {
-      const message='Connexion employé nécessaire. Les opérations restent sur cette caisse.';
-      if (user && Date.now()-_lastTerminalWarning>60000) {
-        _lastTerminalWarning=Date.now();
-        window.UI?.toast?.(message,'warning',9000);
-      }
-      throw new Error(message);
-    }
-  }
-  if (status.enforced && !status.allowed) {
-    const message = 'Poste non autorisé. Synchronisation suspendue. Vérifiez le poste depuis l’écran de connexion.';
-    if (Date.now() - _lastTerminalWarning > 60000) {
-      _lastTerminalWarning = Date.now();
-      window.UI?.toast?.(message, 'error', 10000);
-    }
-    throw new Error(message);
-  }
+  } catch (_) { /* jamais bloquant */ }
 }
 
 function _setupRealtime(sbClient) {

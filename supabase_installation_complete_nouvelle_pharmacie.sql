@@ -1,71 +1,25 @@
--- ═══════════════════════════════════════════════════════════════════════════════
--- OrdiveX — INSTALLATION COMPLÈTE EN UN SEUL SCRIPT (nouvelle pharmacie)
---
--- Ce fichier est la fusion, dans l'ordre, de :
---   1. supabase_schema.sql                         (schéma principal)
---   2. supabase_nouvelle_pharmacie_complements.sql (compléments : prep_transfers,
---      colonnes invoices/saleItems/cashRegister/app_users/sales manquantes,
---      table stockValueSnapshots, paiement partiel + suppression patient)
---
--- Objectif : exécuter UN SEUL script (au lieu de deux, dans l'ordre) dans le SQL
--- Editor d'un projet Supabase TOUT NEUF, pour une pharmacie qui n'a encore jamais
--- été installée. Les deux fichiers sources ci-dessus restent inchangés et à jour
--- séparément — ce fichier est régénéré à partir d'eux, il ne doit jamais être édité
--- à la main : si l'un des deux fichiers sources change, refusionnez-les ici.
---
--- ⚠️ Comme supabase_schema.sql, ce script commence par des DROP TABLE ... CASCADE
--- (voir section 0 ci-dessous) — à n'exécuter QUE sur un projet Supabase neuf et
--- VIDE. Ne jamais le relancer sur un projet contenant déjà des données réelles
--- d'une pharmacie en activité : ça les supprimerait. Pour une pharmacie déjà en
--- place, voir plutôt la section "Pharmacie déjà en place avant le 29/10/2026 ?"
--- du fichier GUIDE_INSTALLATION_NOUVELLE_PHARMACIE.md (scripts de réparation
--- ajout_colonnes_paiement_facture_categorie_caisse.sql puis
--- ajout_colonnes_sales_dettes_assurance.sql).
---
--- Après exécution : Authentication → Sign In / Providers → activer "Anonymous
--- Sign-Ins" (étape 3 du guide), puis continuer à l'étape 4 du guide
--- (URL + clé API) — ce script ne couvre que la partie base de données.
--- ═══════════════════════════════════════════════════════════════════════════════
+-- OrdiveX — INSTALLATION COMPLÈTE 9.13.9 sur un projet Supabase NEUF
+-- Pour une pharmacie existante, utiliser uniquement supabase_mise_a_jour_pharmacie_existante_9_13_8.sql.
+-- Initialiser le premier compte administrateur avant les connexions des employés.
+-- Voir GUIDE_INSTALLATION_NOUVELLE_PHARMACIE.md.
+-- Généré avec node tests/prepare-supabase.cjs --write
+-- Vérifier le projet sélectionné. Exécuter le fichier entier dans le SQL Editor.
+BEGIN;
+SET LOCAL search_path = public, pg_temp;
+SET LOCAL lock_timeout = '2s';
+SET LOCAL ordivex.mode_9138 = 'installation';
+DO $verification$
+BEGIN
+  IF to_regnamespace('ordivex_private') IS NOT NULL OR EXISTS (
+    SELECT FROM pg_class WHERE relnamespace='public'::regnamespace
+      AND relkind IN ('r','p','v','m','f','S')
+  ) THEN
+    RAISE EXCEPTION 'Projet déjà utilisé. Installation refusée. Utiliser le script pour pharmacie existante.';
+  END IF;
+END;
+$verification$;
 
-
--- ═══════════════════════════════════════════════════════════════════════════════
-
--- ═══════════════════════════════════════════════════════════════════════════════
--- PARTIE 1/2 — supabase_schema.sql (contenu intégral, inchangé)
--- ═══════════════════════════════════════════════════════════════════════════════
-
--- ============================================================
--- PHARMA_PROJET v3.2.1 — Schéma Supabase COMPLET (STABLE)
--- 
--- DESCRIPTION :
--- Ce fichier contient la structure complète de la base de données 
--- Supabase pour PharmaProjet. Il inclut toutes les tables, 
--- types de données et politiques de sécurité (RLS).
--- ============================================================
-
--- ═══════════════════════════════════════════════════════════════
--- 0. NETTOYAGE — Supprime les tables existantes (ordre = dépendances)
--- ═══════════════════════════════════════════════════════════════
-DROP TABLE IF EXISTS "cashRegister" CASCADE;
-DROP TABLE IF EXISTS "auditLog" CASCADE;
-DROP TABLE IF EXISTS "app_users" CASCADE;
-DROP TABLE IF EXISTS "users" CASCADE;
-DROP TABLE IF EXISTS "returns" CASCADE;
-DROP TABLE IF EXISTS alerts CASCADE;
-DROP TABLE IF EXISTS "saleItems" CASCADE;
-DROP TABLE IF EXISTS sales CASCADE;
-DROP TABLE IF EXISTS movements CASCADE;
-DROP TABLE IF EXISTS stock CASCADE;
-DROP TABLE IF EXISTS lots CASCADE;
-DROP TABLE IF EXISTS invoices CASCADE;
-DROP TABLE IF EXISTS "purchaseOrders" CASCADE;
-DROP TABLE IF EXISTS suppliers CASCADE;
-DROP TABLE IF EXISTS prescriptions CASCADE;
-DROP TABLE IF EXISTS patients CASCADE;
-DROP TABLE IF EXISTS products CASCADE;
-DROP TABLE IF EXISTS settings CASCADE;
-
--- ═══════════════════════════════════════════════════════════════
+-- PARTIE 1/3 — supabase_schema.sql sans les suppressions initiales
 -- 1. TABLE PRODUCTS — Catalogue des médicaments
 -- ═══════════════════════════════════════════════════════════════
 CREATE TABLE products (
@@ -873,7 +827,7 @@ DROP POLICY IF EXISTS "allow_insert_push" ON push_tracking;
 CREATE POLICY "allow_insert_push" ON push_tracking FOR INSERT WITH CHECK (true);
 DROP POLICY IF EXISTS "allow_select_admin_push" ON push_tracking;
 CREATE POLICY "allow_select_admin_push" ON push_tracking FOR SELECT USING (true);
--- Sans cette colonne, impossible de savoir si "quantité: 2" signifie 2 boîtes ou 2 comprimés 
+-- Sans cette colonne, impossible de savoir si "quantité: 2" signifie 2 boîtes ou 2 comprimés
 ALTER TABLE "saleItems" ADD COLUMN IF NOT EXISTS "saleMode" TEXT DEFAULT 'box';
 
 -- ═══════════════════════════════════════════════════════════════════════════════
@@ -1095,15 +1049,15 @@ ALTER TABLE "saleItems" ADD COLUMN IF NOT EXISTS dosage TEXT;
 ALTER TABLE "saleItems" ADD COLUMN IF NOT EXISTS "requiresPrescription" BOOLEAN DEFAULT false;
 
 -- 1. Ajouter la colonne 'shift' à la table des utilisateurs
-ALTER TABLE app_users 
+ALTER TABLE app_users
 ADD COLUMN IF NOT EXISTS shift TEXT DEFAULT NULL;
 
 -- 2. Ajouter la colonne 'data' à la table des paramètres
-ALTER TABLE settings 
+ALTER TABLE settings
 ADD COLUMN IF NOT EXISTS data JSONB DEFAULT NULL;
 
 -- 3. Corriger le type de entityId dans auditLog (bigint → text)
-ALTER TABLE "auditLog" 
+ALTER TABLE "auditLog"
 ALTER COLUMN "entityId" TYPE TEXT USING "entityId"::TEXT;
 
 -- ═══════════════════════════════════════════════
@@ -1231,10 +1185,7 @@ WHERE table_schema = 'public'
   AND table_name IN ('insurances', 'insurancePayments')
 ORDER BY table_name;
 
--- ═══════════════════════════════════════════════════════════════════════════════
--- PARTIE 2/2 — supabase_nouvelle_pharmacie_complements.sql (contenu intégral, inchangé)
--- ═══════════════════════════════════════════════════════════════════════════════
-
+-- PARTIE 2/3 — supabase_nouvelle_pharmacie_complements.sql
 -- ═══════════════════════════════════════════════════════════════════════════════
 -- OrdiveX — Compléments schéma pour une NOUVELLE pharmacie
 --
@@ -1425,3 +1376,131 @@ WHERE table_schema = 'public'
         'amountPaid', 'lastPaymentAt', 'lastPaymentMethod'))
     OR (table_name = 'patients' AND column_name IN ('deletedAt', 'deletedBy')))
 ORDER BY table_name, column_name;
+
+-- Certains projets ne donnent aucun droit implicite au rôle authenticated.
+-- Les restrictions de la partie 3 prennent effet dans la même transaction.
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.invoices, public.shifts,
+  public.insurances, public."insurancePayments" TO authenticated;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, anon;
+
+-- PARTIE 3/3 — Registre de postes (inerte, non activé) et schéma stock 9.13.8-9.13.12
+--
+-- Décision du 20/12/2026 : aucun poste ne doit jamais être bloqué, sur
+-- aucune pharmacie, neuve ou existante. Le registre de postes
+-- (ordivex_private.terminals) et la fonction de diagnostic sont créés, mais
+-- AUCUNE politique restrictive n'est appliquée aux tables métier : enforced
+-- reste toujours false, et le client (js/db.js, _checkSyncAccess) n'interroge
+-- de toute façon plus ce statut pour bloquer quoi que ce soit. Les fonctions
+-- ordivex_stock_apply (RPC de synchro atomique) et ordivex_employee_login
+-- (connexion employé serveur) ne sont PAS installées ici : le client les
+-- appelle uniquement si elles existent, et leur propre contrôle interne
+-- ("Poste non autorisé") bloquerait la synchro indépendamment du client tant
+-- qu'aucun poste n'est enregistré. Voir migration_acces_9_13_8.sql,
+-- activation_acces_9_13_8.sql, migration_stock_9_13_8.sql et
+-- migration_connexion_employes_9_13_9.sql si ce modèle doit être réactivé un
+-- jour — il faudra alors aussi rétablir le contrôle côté client.
+CREATE SCHEMA IF NOT EXISTS ordivex_private;
+REVOKE ALL ON SCHEMA ordivex_private FROM PUBLIC, anon, authenticated;
+GRANT USAGE ON SCHEMA ordivex_private TO authenticated;
+CREATE TABLE IF NOT EXISTS ordivex_private.terminals (
+  user_id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  label text NOT NULL CHECK (btrim(label) <> ''),
+  enabled boolean NOT NULL DEFAULT true,
+  registered_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+REVOKE ALL ON ordivex_private.terminals FROM PUBLIC, anon, authenticated;
+GRANT SELECT (user_id, enabled) ON ordivex_private.terminals TO authenticated;
+ALTER TABLE ordivex_private.terminals ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS ordivex_self ON ordivex_private.terminals;
+CREATE POLICY ordivex_self ON ordivex_private.terminals FOR SELECT TO authenticated
+  USING (user_id = (SELECT auth.uid()) AND enabled);
+
+CREATE OR REPLACE FUNCTION ordivex_private.terminal_allowed()
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path = ''
+AS $allowed$
+  SELECT EXISTS (SELECT 1 FROM ordivex_private.terminals
+    WHERE user_id = (SELECT auth.uid()) AND enabled);
+$allowed$;
+REVOKE ALL ON FUNCTION ordivex_private.terminal_allowed() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION ordivex_private.terminal_allowed() TO authenticated;
+
+-- Le diagnostic ne révèle que l'identité de la session en cours.
+CREATE OR REPLACE FUNCTION public.ordivex_terminal_status()
+RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path = ''
+AS $status$
+  SELECT pg_catalog.jsonb_build_object(
+    'uid', auth.uid(), 'allowed', ordivex_private.terminal_allowed(),
+    'enforced', EXISTS (SELECT 1 FROM pg_catalog.pg_policy
+      WHERE polrelid = 'public.products'::regclass AND polname = 'ordivex_terminal' AND NOT polpermissive)
+  );
+$status$;
+REVOKE ALL ON FUNCTION public.ordivex_terminal_status() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.ordivex_terminal_status() TO authenticated;
+
+-- Tables et colonnes nécessaires aux fonctionnalités de stock 9.13.8-9.13.12
+-- (inventaires physiques, lots, mouvements détaillés, réconciliation) — même
+-- modèle d'accès ouvert que le reste du schéma (RLS avec politique
+-- permissive, sans filtre par poste).
+CREATE TABLE IF NOT EXISTS public.inventories (
+  id bigint PRIMARY KEY, date text, "userId" bigint, status text, notes text,
+  "updatedAt" bigint, "createdAt" bigint,
+  datetime text, type text, scope text, "productsCount" integer,
+  "gapsCount" integer, "gapsValue" numeric, items jsonb
+);
+ALTER TABLE public.inventories ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "inventories_policy_all" ON public.inventories;
+CREATE POLICY "inventories_policy_all" ON public.inventories FOR ALL USING (true) WITH CHECK (true);
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.inventories TO authenticated;
+
+CREATE TABLE IF NOT EXISTS public."inventoryAdjustments" (
+  id bigint PRIMARY KEY, "inventoryId" bigint, "productId" bigint, "lotId" bigint,
+  "expectedQty" integer, "countedQty" integer, difference integer, date text,
+  "userId" bigint, notes text, "updatedAt" bigint, "createdAt" bigint,
+  "time" text, "oldQty" integer, "newQty" integer, gap integer, reason text
+);
+ALTER TABLE public."inventoryAdjustments" ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "inventoryAdjustments_policy_all" ON public."inventoryAdjustments";
+CREATE POLICY "inventoryAdjustments_policy_all" ON public."inventoryAdjustments" FOR ALL USING (true) WITH CHECK (true);
+GRANT SELECT, INSERT, UPDATE, DELETE ON public."inventoryAdjustments" TO authenticated;
+
+ALTER TABLE public.stock
+  ADD COLUMN IF NOT EXISTS "lastMovementId" bigint;
+
+ALTER TABLE public.movements
+  ADD COLUMN IF NOT EXISTS "stockBefore" integer,
+  ADD COLUMN IF NOT EXISTS "previousMovementId" bigint,
+  ADD COLUMN IF NOT EXISTS "stockAfter" integer,
+  ADD COLUMN IF NOT EXISTS "subType" text,
+  ADD COLUMN IF NOT EXISTS "lotNumber" text,
+  ADD COLUMN IF NOT EXISTS reference text,
+  ADD COLUMN IF NOT EXISTS note text,
+  ADD COLUMN IF NOT EXISTS "invoiceRef" text;
+
+ALTER TABLE public.lots
+  ADD COLUMN IF NOT EXISTS "invoiceId" bigint,
+  ADD COLUMN IF NOT EXISTS "invoiceRef" text,
+  ADD COLUMN IF NOT EXISTS location text,
+  ADD COLUMN IF NOT EXISTS "initialQuantity" integer,
+  ADD COLUMN IF NOT EXISTS "purchasePrice" numeric,
+  ADD COLUMN IF NOT EXISTS "salePrice" numeric;
+
+ALTER TABLE public."saleItems"
+  ADD COLUMN IF NOT EXISTS "lotAllocations" jsonb,
+  ADD COLUMN IF NOT EXISTS "stockUnitFactor" integer,
+  ADD COLUMN IF NOT EXISTS "saleMode" text,
+  ADD COLUMN IF NOT EXISTS "lotNumber" text;
+ALTER TABLE public.sales ADD COLUMN IF NOT EXISTS "paymentDetails" jsonb;
+
+CREATE UNIQUE INDEX IF NOT EXISTS ordivex_stock_product ON public.stock ("productId");
+CREATE INDEX IF NOT EXISTS ordivex_lots_product ON public.lots ("productId");
+
+NOTIFY pgrst, 'reload schema';
+
+-- Vérification : controle_actif doit valoir false, et les deux fonctions
+-- avancées (stock_apply, employee_login) ne doivent pas exister sur une
+-- pharmacie neuve.
+SELECT (SELECT count(*) FROM ordivex_private.terminals WHERE enabled) AS postes_enregistres,
+  (public.ordivex_terminal_status()->>'enforced')::boolean AS controle_actif,
+  to_regprocedure('public.ordivex_stock_apply(jsonb)') IS NOT NULL AS fonction_stock_presente,
+  to_regprocedure('public.ordivex_employee_login(text,text,text)') IS NOT NULL AS connexion_employes;
+COMMIT;

@@ -16,22 +16,24 @@ let posStock = {};
 let posLots = [];
 let posUncertain = new Set();
 let posTracked = new Set();
+let posUnavailable = new Set();
 
 function loadPOSStock(stockAll, allLots) {
-  posLots = allLots.filter(l => l.status === 'active' && (!l.expiryDate || UI.daysUntilExpiry(l.expiryDate) > 0));
+  posLots = allLots.filter(l=>l.status==='active' && l.quantity>0 &&
+    (!l.expiryDate || StockLedger.sellable({...l,location:'rayon'})));
   posStock = {};
   posUncertain = new Set();
   posTracked = new Set();
-  const positive = new Set();
-  for (const lot of allLots) {
-    posTracked.add(lot.productId);
-    if (lot._stockConflict) posUncertain.add(lot.productId);
-    if (StockLedger.physical(lot) && lot.quantity > 0) positive.add(lot.productId);
-  }
+  posUnavailable = new Set();
+  const describe = StockLedger.stockIndex(stockAll, allLots);
+  for (const lot of allLots) posTracked.add(lot.productId);
   for (const s of stockAll) {
-    if (s._stockConflict || !Number.isSafeInteger(s.quantity) || s.quantity < 0 ||
-        (s.quantity === 0 && positive.has(s.productId))) posUncertain.add(s.productId);
-    else posStock[s.productId] = s.quantity;
+    const info = describe({id:s.productId});
+    if (info.stockMismatch || info.noLot) posUncertain.add(s.productId);
+    else {
+      posStock[s.productId] = info.available;
+      if (!info.available && s.quantity>0) posUnavailable.add(s.productId);
+    }
   }
 }
 
@@ -1120,9 +1122,9 @@ function refreshGrid() {
     const unitFull = p.unit || 'Boîte';
 
     let stockText = '';
-    const locTag = (p.hasLots || posTracked.has(p.id)) ? ' <small style="font-size:10px;color:var(--primary)">(Total)</small>' : '';
+    const locTag = (p.hasLots || posTracked.has(p.id)) ? ' <small style="font-size:10px;color:var(--primary)">(rayon)</small>' : '';
     if (rupt) {
-      stockText = needsStockCheck(p) ? 'Stock à vérifier' : '<i data-lucide="x-circle"></i> Rupture' + locTag;
+      stockText = needsStockCheck(p) ? 'Stock à vérifier' : posUnavailable.has(p.id) ? 'Indisponible en rayon' : '<i data-lucide="x-circle"></i> Rupture' + locTag;
     } else if (p.allowUnitSale) {
       const totU = (p.unitsPerBox || 1) * (p.subUnitsPerBox || 1);
       const boxes = Math.floor(q / totU);
@@ -2440,9 +2442,9 @@ async function commitSaleStock(saleData, cart, patientName) {
       const p = ctx.product(pid);
       if (p.status === 'inactive') throw new Error('Produit inactif — ' + p.name);
       const factor = StockLedger.unitFactor(p, item.saleMode || 'box');
-      const eligible = ctx.lots(pid).filter(l => StockLedger.onShelf(l) &&
-        (!l.expiryDate || UI.daysUntilExpiry(l.expiryDate) > 0))
+      const eligible = ctx.lots(pid).filter(StockLedger.sellable)
         .sort((a, b) => (a.expiryDate || '9999').localeCompare(b.expiryDate || '9999'));
+      if (!ctx.lots(pid).length) throw new Error('Lot manquant. Rattachez le stock à un lot vérifié avant la vente.');
       if (p.hasLots && !eligible.length) throw new Error('Aucun lot vendable pour ' + p.name);
       const allocations = ctx.withdraw(pid, StockLedger.quantity(item.qty) * factor, eligible, {
         subType: 'SALE', reference: 'SALE-' + saleId,
@@ -2452,7 +2454,8 @@ async function commitSaleStock(saleData, cart, patientName) {
         quantity: item.qty, unitPrice: item.unitPrice, purchasePrice: item.purchasePrice, total: item.total,
         lotNumber: allocations[0]?.lotNumber || null, lotId: allocations[0]?.lotId || null,
         saleMode: item.saleMode || 'box', lotAllocations: allocations, stockUnitFactor: factor });
-      totals.set(pid, ctx.balance(pid));
+      totals.set(pid,{physical:ctx.balance(pid),
+        available:ctx.lots(pid).filter(StockLedger.sellable).reduce((n,l)=>n+l.quantity,0)});
     }
     return totals;
   }, { stores: ['sales', 'saleItems'] });
@@ -2828,7 +2831,11 @@ async function _validerVenteLogic() {
     const balances = await commitSaleStock(saleData, cart, posCurrentPatient?.name);
     committedTicket = saleId;
     posCart = [];
-    balances.forEach((qty, pid) => { posStock[pid] = qty; });
+    balances.forEach(({available,physical},pid) => {
+      posStock[pid] = available;
+      if (!available && physical>0) posUnavailable.add(pid);
+      else posUnavailable.delete(pid);
+    });
     window._posDataTime = 0;
 
     // Si cette vente provient de la file de préparation, clôturer le transfert

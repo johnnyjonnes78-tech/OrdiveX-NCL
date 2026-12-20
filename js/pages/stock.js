@@ -12,6 +12,7 @@ function buildStockRows(products, stockAll, lots, settings) {
 
 function stockDiagnostics(products, stocks, lots) {
   const rows = StockLedger.unlinked(products, stocks, lots);
+  window._unlinkedStockRows = rows;
   const mount = document.getElementById('stock-unlinked');
   if (!mount) return;
   const wasOpen = mount.querySelector('details')?.open;
@@ -19,18 +20,29 @@ function stockDiagnostics(products, stocks, lots) {
   if (!rows.length) { mount.replaceChildren(); return; }
   const count = rows.reduce((n, r) => n + r.units, 0);
   const numericId = row => Number.isSafeInteger(row.productId) ? row.productId : 'Inconnu';
+  // Réservé aux cas les plus simples (un seul solde, pas de doublon) — les
+  // références avec plusieurs soldes ou une anomalie numérique nécessitent une
+  // vérification manuelle avant toute action, jamais une création en un clic.
+  const canClaim = row => !row.invalid && row.balances === 1 && Number.isSafeInteger(row.productId) &&
+    DB.AppState.currentUser?.role === 'admin' && Auth.can('stock_adjust');
+  const anomalyText = row => row.invalid || row.balances > 1 ? 'À contrôler' : '';
+  // values() sert exclusivement à l'export CSV : jamais de HTML dans cette fonction.
   const values = row => [numericId(row), row.balances, row.balances ? row.units : 'Absent',
-    row.lots, row.lotUnits, row.invalid || row.balances > 1 ? 'À contrôler' : ''];
+    row.lots, row.lotUnits, anomalyText(row)];
   const titles = ['Identifiant produit', 'Soldes', 'Unités enregistrées', 'Lots', 'Unités des lots physiques', 'Anomalie'];
+  const rowHTML = row => '<tr>' + [numericId(row), row.balances, row.balances ? row.units : 'Absent', row.lots, row.lotUnits]
+    .map(v => '<td>' + v + '</td>').join('') +
+    '<td>' + (anomalyText(row) || (canClaim(row) ? `<button type="button" class="btn btn-xs btn-danger" onclick="showClaimOrphanStock(${row.productId})">Créer la fiche</button>` : '')) + '</td></tr>';
   mount.innerHTML = `
     <details class="card" style="padding:12px;margin-bottom:12px" ${wasOpen ? 'open' : ''}>
       <summary style="cursor:pointer;color:var(--danger)"><strong>${rows.length} référence(s) sans fiche produit · ${count} unités dans les soldes</strong></summary>
       <p>Ces lignes restent conservées à part. Vérifiez la synchronisation, les justificatifs de réception et le comptage avant toute régularisation. Les deux colonnes de quantités ne s’additionnent pas.</p>
       ${rows.length > 25 ? '<p>Les 25 premières références sont affichées par quantité décroissante.</p>' : ''}
       ${Auth.can('stock_export') ? '<button type="button" class="btn btn-secondary">Exporter toutes les références sans fiche (CSV)</button>' : ''}
-      <div style="overflow:auto"><table><thead><tr>${titles.map(t => '<th>' + t + '</th>').join('')}</tr></thead>
-      <tbody>${rows.slice(0,25).map(r => '<tr>' + values(r).map(v => '<td>' + v + '</td>').join('') + '</tr>').join('')}</tbody></table></div>
+      <div style="overflow:auto"><table><thead><tr>${[...titles.slice(0,-1), 'Anomalie / Action'].map(t => '<th>' + t + '</th>').join('')}</tr></thead>
+      <tbody>${rows.slice(0,25).map(rowHTML).join('')}</tbody></table></div>
     </details>`;
+  if (window.lucide) lucide.createIcons();
   mount.querySelector('button')?.addEventListener('click', () => {
     if (!Auth.can('stock_export')) return;
     const csv = [titles, ...rows.map(values)].map(cells => cells.join(';')).join('\r\n');
@@ -56,7 +68,7 @@ async function renderStock(container) {
   const products = allProducts.filter(p => p.status !== 'inactive');
   await new Promise(r => setTimeout(r, 0));
   const stockData = buildStockRows(products, stockAll, lots, settings || []);
-  const mismatchCount = stockData.filter(p => p.stockMismatch).length;
+  const mismatchCount = stockData.filter(p => p.stockMismatch || p.noLot).length;
   // Compte les LOTS (pas les produits) en réserve avec du stock réel — sert
   // au bouton de transfert groupé vers le rayon (ex: après un import stock
   // CSV sans colonne Emplacement, qui met tout en réserve par défaut).
@@ -199,7 +211,7 @@ function filterStock() {
   else if (status === 'low') data = data.filter(p => p.currentStock > 0 && p.currentStock <= p.minStock);
   else if (status === 'ok') data = data.filter(p => p.currentStock > p.minStock);
   else if (status === 'instock') data = data.filter(p => p.currentStock > 0);
-  else if (status === 'mismatch') data = data.filter(p => p.stockMismatch);
+  else if (status === 'mismatch') data = data.filter(p => p.stockMismatch || p.noLot);
   else if (status === 'expiry' || status === 'expired') {
     const matchesDate = value => {
       const date = StockLedger.expiryDay(value);
@@ -267,11 +279,17 @@ function renderStockTable(data) {
         <span class="text-muted text-sm">${r.dci || r.brand || ''}</span>
       </div>` },
     { label: 'Catégorie', render: r => `<span class="category-tag">${r.category}</span>` },
-    { label: 'Stock', render: r => r.stockMismatch
-        ? '<span class="badge badge-warning">' + (r.waiting ? 'Mouvement en attente' : r.syncConflict ? 'Conflit de synchronisation' : 'À vérifier') +
-        ' · total ' + (r.currentStock ?? 'absent') + ' · lots ' + r.lotSum + '</span>'
-      : r.currentStock === null ? '<span class="badge badge-neutral">Sans stock initial</span>'
-      : UI.stockBadge(r.currentStock, r.minStock, r) + (r.blocked ? ' · ' + r.blocked + ' bloqué(s)' : '') },
+    { label: 'Stock physique et disponibilité', render: r => {
+      if (r.uninitialized) return '<span class="badge badge-neutral">Sans stock initial</span>';
+      const alert = r.waiting ? 'Mouvement en attente' : r.syncConflict ? 'Conflit de synchronisation'
+        : r.invalid ? 'Lot invalide' : r.isolated ? 'Ancien solde hors lots isolés'
+        : r.noLot ? 'Lot à identifier' : r.stockMismatch ? 'Écart à compter' : '';
+      const status = alert ? '<span class="badge badge-warning">'+alert+'</span><br>' : '';
+      const available = r.stockMismatch || r.noLot ? 'Vérification requise' : 'Rayon disponible ' + r.available;
+      return status + 'Solde ' + (Number.isSafeInteger(r.currentStock) ? r.currentStock : 'à vérifier') +
+        ' · Lots physiques ' + (r.invalid ? 'à vérifier' : r.lotSum) + '<br>' +
+        '<small>'+available+' · Réserve active '+r.qtyReserve+'<br>Bloqués '+r.blocked+' · Rappelés '+r.recalled+'</small>';
+    } },
     { label: 'Min. Seuil', key: 'minStock' },
     { label: 'Lots actifs', render: r => `<span class="text-center">${r.lots.length}</span>` },
     {
@@ -289,6 +307,9 @@ function renderStockTable(data) {
         <button class="btn btn-xs btn-primary" onclick="viewProductLots(${r.id})" title="Voir les lots"><i data-lucide="package"></i></button>
         <button class="btn btn-xs btn-secondary" onclick="showStockMovements(${r.id})" title="Mouvements"><i data-lucide="clipboard-list"></i></button>
         ${Auth.can('inventory_adjust') || Auth.can('stock_adjust') || DB.AppState.currentUser?.role === 'admin' ? `<button class="btn btn-xs btn-warning" onclick="showAdjustStock(${r.id})" title="Ajuster le stock"><i data-lucide="pencil"></i></button>` : ''}
+        ${r.stockMismatch && !r.invalid && DB.AppState.currentUser?.role === 'admin' && Auth.can('stock_adjust') ? `<button class="btn btn-xs btn-danger" onclick="showReconcileStock(${r.id})" title="Corriger l'écart (aligner sur les lots)"><i data-lucide="scale"></i></button>` : ''}
+        ${r.noLot && DB.AppState.currentUser?.role === 'admin' && Auth.can('stock_adjust') ? `<button class="btn btn-xs btn-danger" onclick="showDeclareLotForStock(${r.id})" title="Déclarer un lot pour ce stock"><i data-lucide="package-plus"></i></button>` : ''}
+        ${r.invalid && DB.AppState.currentUser?.role === 'admin' && Auth.can('stock_adjust') ? `<button class="btn btn-xs btn-danger" onclick="showFixInvalidLots(${r.id})" title="Corriger les lots invalides"><i data-lucide="wrench"></i></button>` : ''}
         ${Auth.can('products_edit') ? `<button class="btn btn-xs btn-ghost" onclick="editProduct(${r.id})" title="Modifier"><i data-lucide="edit-3"></i></button>` : ''}
       </div>` },
   ];
@@ -781,6 +802,414 @@ async function submitAdjustStock(productId, oldQty) {
     UI.toast('Erreur ajustement : ' + (err.message || err), 'error');
   }
 }
+// Corrige un écart solde/lots en alignant le solde affiché sur la somme des
+// lots physiques — jamais l'inverse, et jamais automatiquement : réservé à un
+// administrateur avec le droit stock_adjust, justification obligatoire. Le
+// primitif StockLedger.reconcile() recalcule lui-même la somme des lots au
+// moment de l'écriture (pas la valeur affichée ici, potentiellement
+// périmée) et refuse si elle a changé entre-temps.
+async function showReconcileStock(productId) {
+  try {
+    if (DB.AppState.currentUser?.role !== 'admin' || !Auth.can('stock_adjust')) {
+      UI.toast('Seul un administrateur avec le droit d\'ajustement de stock peut corriger un écart.', 'error');
+      return;
+    }
+    const [product, stockAll, lotsAll, settingsAll, movementsForProduct] = await Promise.all([
+      DB.dbGet('products', productId),
+      DB.dbGetAll('stock'),
+      DB.dbGetAll('lots'),
+      DB.dbGetAll('settings'),
+      DB.dbGetAll('movements', 'productId', productId),
+    ]);
+    if (!product) { UI.toast('Produit introuvable', 'error'); return; }
+
+    const describe = StockLedger.stockIndex(stockAll, lotsAll);
+    const row = describe(product);
+    if (!row.stockMismatch || row.invalid) {
+      UI.toast(row.invalid ? 'Un lot de ce produit est invalide — corrigez-le d\'abord dans Voir les lots.' : 'Ce produit n\'a pas d\'écart à corriger.', 'info');
+      return;
+    }
+
+    const stockRow = stockAll.find(s => s.productId === productId);
+    window._reconcileSnapshot = {
+      productId,
+      stockId: stockRow ? stockRow.id : null,
+      lotIds: row.lots.map(l => l.id),
+      target: row.lotSum,
+      before: row.currentStock,
+      project: String(settingsAll.find(s => s.key === 'supabase_url')?.value || '').trim().replace(/\/+$/, ''),
+      movementCount: movementsForProduct.length,
+    };
+
+    UI.modal('<i data-lucide="scale" class="modal-icon-inline"></i> Corriger l\'écart de stock', `
+      <form id="reconcile-stock-form" class="form-grid">
+        <div class="rx-detail-card" style="margin-bottom:16px">
+          <h4>${product.name}</h4>
+          <div class="detail-row"><span>Code</span><span><code>${product.code || '—'}</code></span></div>
+          <div class="detail-row"><span>Solde actuel</span><span><strong>${Number.isSafeInteger(row.currentStock) ? row.currentStock : 'absent'}</strong></span></div>
+          <div class="detail-row"><span>Somme des lots physiques</span><span><strong>${row.lotSum}</strong></span></div>
+          <div class="detail-row"><span>Lots actifs</span><span>${row.lots.length}</span></div>
+        </div>
+        <div class="info-box-small" style="margin-bottom:12px">
+          <i data-lucide="alert-triangle"></i>
+          Cette action aligne uniquement le solde affiché (${Number.isSafeInteger(row.currentStock) ? row.currentStock : 'absent'} → ${row.lotSum}).
+          Elle ne modifie aucun lot. Vérifiez d'abord que les lots reflètent bien un comptage ou une pièce réelle avant de confirmer — une correction ne peut pas être annulée automatiquement.
+        </div>
+        <div class="form-group">
+          <label>Justification *</label>
+          <textarea name="note" class="form-control" rows="3" required placeholder="Ex : comptage physique du 20/12, pièce de réception BC-..., etc."></textarea>
+        </div>
+      </form>
+    `, {
+      footer: `
+        <button class="btn btn-secondary" onclick="UI.closeModal()">Annuler</button>
+        <button class="btn btn-danger" onclick="submitReconcileStock(${productId})"><i data-lucide="check"></i> Corriger</button>
+      `
+    });
+    if (window.lucide) lucide.createIcons();
+  } catch (err) {
+    UI.toast('Erreur : ' + (err.message || err), 'error');
+  }
+}
+window.showReconcileStock = showReconcileStock;
+
+async function submitReconcileStock(productId) {
+  try {
+    const snap = window._reconcileSnapshot;
+    if (!snap || snap.productId !== productId) { UI.toast('Rouvrez la fiche avant de corriger.', 'error'); return; }
+    if (DB.AppState.currentUser?.role !== 'admin' || !Auth.can('stock_adjust')) {
+      UI.toast('⛔ Permission refusée.', 'error'); return;
+    }
+    const form = document.getElementById('reconcile-stock-form');
+    if (!form || !form.checkValidity()) { if (form) form.reportValidity(); return; }
+    const data = Object.fromEntries(new FormData(form));
+    if (!data.note || !data.note.trim()) { UI.toast('La justification est obligatoire.', 'warning'); return; }
+    const note = data.note.trim();
+
+    const review = {
+      verify(ctx) {
+        if (ctx.project !== snap.project) throw new Error('La configuration cloud a changé depuis l\'ouverture — rouvrez la fiche.');
+      },
+      checkQueue(rows) {
+        const touched = rows.some(r => r.status === 'stock_pending' && r.operation && Array.isArray(r.operation.changes) && (
+          (snap.stockId != null && r.operation.changes.includes('stock:' + snap.stockId)) ||
+          snap.lotIds.some(id => r.operation.changes.includes('lots:' + id))
+        ));
+        if (touched) throw new Error('Une opération sur ce produit est déjà en attente d\'envoi — attendez sa synchronisation avant de corriger.');
+      },
+      checkScope() { /* le projet cible est déjà vérifié par verify() */ },
+      checkHistory(pid, rows) {
+        if (pid === productId && rows.length !== snap.movementCount) {
+          throw new Error('De nouveaux mouvements sont apparus sur ce produit depuis l\'ouverture — rouvrez la fiche avant de corriger.');
+        }
+      },
+    };
+
+    await StockLedger.commit([productId], ({ reconcile }) => {
+      reconcile(productId, snap.target, { note });
+    }, { review });
+
+    await DB.writeAudit('STOCK_RECONCILE', 'stock', productId, {
+      before: snap.before, after: snap.target, note,
+      by: DB.AppState.currentUser.name || DB.AppState.currentUser.username
+    });
+
+    window._reconcileSnapshot = null;
+    UI.closeModal();
+    UI.toast('Écart corrigé : ' + (Number.isSafeInteger(snap.before) ? snap.before : 'absent') + ' → ' + snap.target, 'success');
+
+    if (navigator.onLine && typeof DB.syncToSupabase === 'function') {
+      DB.syncToSupabase().catch(e => console.warn('[ReconcileStock] Sync différée :', e.message || e));
+    }
+    Router.navigate('stock');
+  } catch (err) {
+    UI.toast('Erreur correction : ' + (err.message || err), 'error');
+  }
+}
+window.submitReconcileStock = submitReconcileStock;
+
+// Rattache un lot à un solde de stock existant qui n'en a aucun (noLot) —
+// ne change JAMAIS la quantité : le lot créé reprend exactement le solde
+// actuel. StockLedger.regularizeOrphan() refuse si un lot existe déjà, si
+// le solde a changé depuis la lecture, ou si la quantité demandée diffère
+// du solde réel au moment de l'écriture.
+async function showDeclareLotForStock(productId) {
+  try {
+    if (DB.AppState.currentUser?.role !== 'admin' || !Auth.can('stock_adjust')) {
+      UI.toast('Seul un administrateur avec le droit d\'ajustement de stock peut régulariser ce stock.', 'error');
+      return;
+    }
+    const [product, stockAll, lotsAll] = await Promise.all([
+      DB.dbGet('products', productId), DB.dbGetAll('stock'), DB.dbGetAll('lots'),
+    ]);
+    if (!product) { UI.toast('Produit introuvable', 'error'); return; }
+    const describe = StockLedger.stockIndex(stockAll, lotsAll);
+    const row = describe(product);
+    if (!row.noLot) { UI.toast('Ce produit a déjà au moins un lot associé.', 'info'); return; }
+
+    UI.modal('<i data-lucide="package-plus" class="modal-icon-inline"></i> Déclarer un lot pour ce stock', `
+      <form id="declare-lot-form" class="form-grid">
+        <div class="rx-detail-card" style="margin-bottom:16px">
+          <h4>${product.name}</h4>
+          <div class="detail-row"><span>Code</span><span><code>${product.code || '—'}</code></span></div>
+          <div class="detail-row"><span>Solde existant</span><span><strong>${row.currentStock}</strong></span></div>
+        </div>
+        <div class="info-box-small" style="margin-bottom:12px">
+          <i data-lucide="alert-triangle"></i>
+          Ce stock n'a aucun lot pour le justifier — il ne peut donc pas être vendu par lot ni suivi en péremption.
+          Cette action crée un lot de <strong>${row.currentStock}</strong> unités pour l'expliquer. Elle ne change pas le solde.
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>N° Lot</label>
+            <input type="text" name="lotNumber" class="form-control" placeholder="LOT-...">
+          </div>
+          <div class="form-group">
+            <label>Date d'expiration</label>
+            <input type="date" name="expiryDate" class="form-control">
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Emplacement</label>
+          <select name="location" class="form-control">
+            <option value="rayon">Rayon</option>
+            <option value="reserve">Réserve</option>
+          </select>
+        </div>
+      </form>
+    `, {
+      footer: `
+        <button class="btn btn-secondary" onclick="UI.closeModal()">Annuler</button>
+        <button class="btn btn-danger" onclick="submitDeclareLotForStock(${productId}, ${row.currentStock})"><i data-lucide="check"></i> Créer le lot</button>
+      `
+    });
+    if (window.lucide) lucide.createIcons();
+  } catch (err) {
+    UI.toast('Erreur : ' + (err.message || err), 'error');
+  }
+}
+window.showDeclareLotForStock = showDeclareLotForStock;
+
+async function submitDeclareLotForStock(productId, expectedQty) {
+  return StockLedger.once('declare-lot-' + productId, async () => {
+    try {
+      if (DB.AppState.currentUser?.role !== 'admin' || !Auth.can('stock_adjust')) {
+        UI.toast('⛔ Permission refusée.', 'error'); return;
+      }
+      const form = document.getElementById('declare-lot-form');
+      if (!form) return;
+      const data = Object.fromEntries(new FormData(form));
+
+      await StockLedger.commit([productId], ({ regularizeOrphan }) => {
+        regularizeOrphan(productId, expectedQty, {
+          lotNumber: data.lotNumber?.trim() || '',
+          expiryDate: data.expiryDate || '',
+          location: data.location || 'rayon',
+        });
+      });
+
+      await DB.writeAudit('STOCK_REGULARIZE_ORPHAN', 'stock', productId, {
+        quantity: expectedQty, lotNumber: data.lotNumber || '', expiryDate: data.expiryDate || '',
+        by: DB.AppState.currentUser.name || DB.AppState.currentUser.username
+      });
+
+      UI.closeModal();
+      UI.toast('Lot créé pour ' + expectedQty + ' unité(s) — solde inchangé.', 'success');
+
+      if (navigator.onLine && typeof DB.syncToSupabase === 'function') {
+        DB.syncToSupabase().catch(e => console.warn('[DeclareLot] Sync différée :', e.message || e));
+      }
+      Router.navigate('stock');
+    } catch (err) {
+      UI.toast('Erreur : ' + (err.message || err), 'error', 7000);
+    }
+  });
+}
+window.submitDeclareLotForStock = submitDeclareLotForStock;
+
+// Attribue une fiche produit à un solde/lot orphelin (identifiant présent dans
+// stock/lots mais sans fiche catalogue). Ne change ni le solde ni les lots —
+// crée uniquement la fiche manquante, avec l'identifiant déjà porté par ces
+// lignes. Réservé aux cas simples (un seul solde, pas d'anomalie numérique) ;
+// voir stockDiagnostics() pour le filtre d'éligibilité affiché à l'écran.
+async function showClaimOrphanStock(productId) {
+  try {
+    if (DB.AppState.currentUser?.role !== 'admin' || !Auth.can('stock_adjust')) {
+      UI.toast('Seul un administrateur avec le droit d\'ajustement de stock peut créer cette fiche.', 'error');
+      return;
+    }
+    const stockAll = await DB.dbGetAll('stock');
+    const stockRows = stockAll.filter(s => s.productId === productId);
+    if (stockRows.length !== 1) {
+      UI.toast('Ce solde a changé depuis le dernier contrôle — rouvrez Gestion des Stocks.', 'error');
+      return;
+    }
+    const qty = stockRows[0].quantity;
+
+    UI.modal('<i data-lucide="file-plus-2" class="modal-icon-inline"></i> Créer la fiche manquante', `
+      <form id="claim-orphan-form" class="form-grid">
+        <div class="rx-detail-card" style="margin-bottom:16px">
+          <div class="detail-row"><span>Identifiant produit (hérité)</span><span><code>${productId}</code></span></div>
+          <div class="detail-row"><span>Solde existant</span><span><strong>${qty}</strong></span></div>
+        </div>
+        <div class="info-box-small" style="margin-bottom:12px">
+          <i data-lucide="alert-triangle"></i>
+          Ce solde de <strong>${qty}</strong> unité(s) n'a aucune fiche médicament. Cette action crée la fiche manquante
+          sur cet identifiant précis — elle ne déplace ni ne fusionne rien. Vérifiez d'abord, si possible, de quel
+          médicament il s'agit réellement (pièce de réception, ancien export, comptage).
+        </div>
+        <div class="form-group">
+          <label>Nom du médicament *</label>
+          <input type="text" name="name" class="form-control" required placeholder="Nom exact du médicament">
+        </div>
+        <div class="form-group">
+          <label>Justification *</label>
+          <textarea name="note" class="form-control" rows="3" required placeholder="Ex : identifié via la pièce de réception du..., comptage physique du..."></textarea>
+        </div>
+      </form>
+    `, {
+      footer: `
+        <button class="btn btn-secondary" onclick="UI.closeModal()">Annuler</button>
+        <button class="btn btn-danger" onclick="submitClaimOrphanStock(${productId}, ${qty})"><i data-lucide="check"></i> Créer la fiche</button>
+      `
+    });
+    if (window.lucide) lucide.createIcons();
+  } catch (err) {
+    UI.toast('Erreur : ' + (err.message || err), 'error');
+  }
+}
+window.showClaimOrphanStock = showClaimOrphanStock;
+
+async function submitClaimOrphanStock(productId, expectedQty) {
+  return StockLedger.once('claim-orphan-' + productId, async () => {
+    try {
+      if (DB.AppState.currentUser?.role !== 'admin' || !Auth.can('stock_adjust')) {
+        UI.toast('⛔ Permission refusée.', 'error'); return;
+      }
+      const form = document.getElementById('claim-orphan-form');
+      if (!form || !form.checkValidity()) { if (form) form.reportValidity(); return; }
+      const data = Object.fromEntries(new FormData(form));
+      if (!data.name || !data.name.trim() || !data.note || !data.note.trim()) {
+        UI.toast('Le nom et la justification sont obligatoires.', 'warning'); return;
+      }
+
+      const review = {
+        verify() {}, checkQueue() {}, checkScope() {}, checkHistory() {},
+      };
+      await StockLedger.commit([productId], ({ claimOrphan }) => {
+        claimOrphan(productId, data.name.trim(), expectedQty, { note: data.note.trim() });
+      }, { review });
+
+      await DB.writeAudit('STOCK_CLAIM_ORPHAN', 'products', productId, {
+        name: data.name.trim(), quantity: expectedQty, note: data.note.trim(),
+        by: DB.AppState.currentUser.name || DB.AppState.currentUser.username
+      });
+
+      UI.closeModal();
+      UI.toast('Fiche « ' + data.name.trim() + ' » créée pour ' + expectedQty + ' unité(s) existante(s).', 'success');
+
+      if (navigator.onLine && typeof DB.syncToSupabase === 'function') {
+        DB.syncToSupabase().catch(e => console.warn('[ClaimOrphan] Sync différée :', e.message || e));
+      }
+      Router.navigate('stock');
+    } catch (err) {
+      UI.toast('Erreur : ' + (err.message || err), 'error', 7000);
+    }
+  });
+}
+window.submitClaimOrphanStock = submitClaimOrphanStock;
+
+// Corrige un ou plusieurs lots numériquement invalides (quantité négative,
+// non numérique, ou lot non physique — détruit/retourné — conservant à tort
+// une quantité). Utilise StockLedger.fixInvalidLot(), une transaction dédiée
+// hors du pipeline habituel : un lot invalide empêche StockLedger.commit() de
+// même démarrer sur ce produit (le calcul de la somme des lots échoue avant
+// toute autre opération). Correction locale à cette caisse — si elle fait
+// apparaître un écart solde/lots, utilisez ensuite "Corriger l'écart" sur ce
+// produit, qui se synchronise normalement.
+async function showFixInvalidLots(productId) {
+  try {
+    if (DB.AppState.currentUser?.role !== 'admin' || !Auth.can('stock_adjust')) {
+      UI.toast('Seul un administrateur avec le droit d\'ajustement de stock peut corriger un lot.', 'error');
+      return;
+    }
+    const [product, lotsAll] = await Promise.all([DB.dbGet('products', productId), DB.dbGetAll('lots')]);
+    if (!product) { UI.toast('Produit introuvable', 'error'); return; }
+    const isInvalid = l => !Number.isSafeInteger(l.quantity) || l.quantity < 0 ||
+      (!StockLedger.physical(l) && l.quantity > 0);
+    const bad = lotsAll.filter(l => l.productId === productId && isInvalid(l));
+    if (!bad.length) { UI.toast('Aucun lot invalide sur ce produit.', 'info'); return; }
+
+    UI.modal('<i data-lucide="wrench" class="modal-icon-inline"></i> Corriger les lots invalides', `
+      <div class="rx-detail-card" style="margin-bottom:16px">
+        <h4>${product.name}</h4>
+        <div class="detail-row"><span>Code</span><span><code>${product.code || '—'}</code></span></div>
+      </div>
+      <div class="info-box-small" style="margin-bottom:12px">
+        <i data-lucide="alert-triangle"></i>
+        ${bad.length} lot(s) ont une quantité invalide (négative, non numérique, ou un lot détruit/retourné qui garde
+        à tort une quantité). Indiquez la quantité réelle (0 si le lot n'existe plus physiquement) pour chacun.
+      </div>
+      <div id="fix-lot-rows">
+        ${bad.map(l => `
+          <div class="form-row" style="align-items:flex-end;margin-bottom:10px;border-bottom:1px solid var(--border);padding-bottom:10px">
+            <div class="form-group" style="flex:2">
+              <label>Lot ${l.lotNumber ? '« ' + l.lotNumber + ' »' : '(sans numéro)'} — statut : ${l.status || '—'}</label>
+              <div class="text-muted text-sm">Quantité actuelle enregistrée : <code>${JSON.stringify(l.quantity)}</code></div>
+            </div>
+            <div class="form-group">
+              <label>Quantité réelle *</label>
+              <input type="number" class="form-control" id="fix-lot-qty-${l.id}" min="0" value="${!StockLedger.physical(l) ? 0 : ''}" required>
+            </div>
+            <div class="form-group">
+              <button type="button" class="btn btn-sm btn-danger" onclick="submitFixInvalidLot(${l.id}, ${productId})">Corriger ce lot</button>
+            </div>
+          </div>`).join('')}
+      </div>
+      <div class="form-group">
+        <label>Justification (commune à ces lots) *</label>
+        <textarea id="fix-lot-note" class="form-control" rows="2" required placeholder="Ex : comptage physique du 20/12, correction d'une donnée historique corrompue"></textarea>
+      </div>
+    `, { footer: `<button class="btn btn-secondary" onclick="UI.closeModal()">Fermer</button>` });
+    if (window.lucide) lucide.createIcons();
+  } catch (err) {
+    UI.toast('Erreur : ' + (err.message || err), 'error');
+  }
+}
+window.showFixInvalidLots = showFixInvalidLots;
+
+async function submitFixInvalidLot(lotId, productId) {
+  return StockLedger.once('fix-lot-' + lotId, async () => {
+    try {
+      if (DB.AppState.currentUser?.role !== 'admin' || !Auth.can('stock_adjust')) {
+        UI.toast('⛔ Permission refusée.', 'error'); return;
+      }
+      const note = document.getElementById('fix-lot-note')?.value?.trim();
+      if (!note) { UI.toast('La justification est obligatoire.', 'warning'); return; }
+      const qtyInput = document.getElementById('fix-lot-qty-' + lotId);
+      if (!qtyInput || qtyInput.value === '') { UI.toast('Indiquez la quantité réelle pour ce lot.', 'warning'); return; }
+
+      const result = await StockLedger.fixInvalidLot(lotId, qtyInput.value, note);
+      await DB.writeAudit('STOCK_FIX_INVALID_LOT', 'lots', lotId, {
+        productId: result.productId, before: result.before, after: result.after, note,
+        by: DB.AppState.currentUser.name || DB.AppState.currentUser.username
+      });
+
+      qtyInput.closest('.form-row')?.remove();
+      UI.toast('Lot corrigé : ' + JSON.stringify(result.before) + ' → ' + result.after +
+        ' (sur cette caisse — vérifiez ensuite « Corriger l\'écart » si le solde diffère des lots).', 'success', 8000);
+
+      if (!document.querySelectorAll('#fix-lot-rows .form-row').length) {
+        UI.closeModal();
+        Router.navigate('stock');
+      }
+    } catch (err) {
+      UI.toast('Erreur : ' + (err.message || err), 'error', 7000);
+    }
+  });
+}
+window.submitFixInvalidLot = submitFixInvalidLot;
+
 // Les anciens raccourcis restent compatibles. Le diagnostic ne modifie aucun lot.
 async function bulkRepairStockLots() {
   await window._softRefreshStock();
@@ -1062,7 +1491,7 @@ window._softRefreshStock = async function() {
     const statsVals = document.querySelectorAll('.stats-bar .stat-val');
     if (statsVals.length >= 7) {
       statsVals[0].textContent = stockData.length;
-      const mismatch = stockData.filter(p => p.stockMismatch).length;
+      const mismatch = stockData.filter(p => p.stockMismatch || p.noLot).length;
       document.getElementById('stock-mismatch').style.display = mismatch ? '' : 'none';
       statsVals[5].textContent = mismatch;
       statsVals[6].textContent = stockData.filter(p => p.uninitialized).length;

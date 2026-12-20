@@ -1,0 +1,72 @@
+-- OrdiveX · Contrôle de la caisse du 19 décembre à 16 h 37 UTC
+-- Réservé au projet aujeuutpfzipmljxihtt, dans SQL Editor. Lecture seule.
+-- Les codes et les noms sont comparés par empreinte. Résultat agrégé uniquement.
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL statement_timeout='15s';
+WITH attendu(id,version,code_sha,nom_sha) AS (
+  VALUES
+    (679,1797671138936,'8b5f5b29d6e7fc4a25d03dfaf36b7d02eb1f52310fcac79a4828a5f651fed044','6a886a7b52765bd2d8cb074803929a656075b39342ac2de7e247c69ceeee5a71'),
+    (1469,1797671139198,'9cb708f8e161bf3d52369ebad00536ac0cc876bc60c3cf6f63b85a2398495d03','035665ec326943707af9439c81feab96f7008013ec1317a5e7ef88ae8ca756f9'),
+    (701,1797671138937,'2ce05c26681a44c1d6bfb4d4d5d3c13749a766034d5602d296d1e885c092cbe1','8d705853cfd3a2592dc8490c72e89d9b97a2866daae1747ad9f006338ba70f1f'),
+    (731,1797671138938,'4b706385f2ffc4cb3b5318d4fba044be6a36944dc95263e1d386be5d05b99939','26e566218a86b8a6fb14d72fc36ab635a0099e939516f8bfe52de78498b45a88'),
+    (1287,1797671139183,'83c85f81da982d4c9ed3c2fcc836cdf2659cfb58f416a0ba429b205847099db5','a02a7715d7ff32d273e413465f25619a3ec612d9b3135dc930e44f33527aeb68'),
+    (1415,1797671139194,'2382878de23938315ab4c1890663304c3efc5452d54d7774deb9a052078d4cca','7352fd4a972cb88565882db94f2ce46ad6c9ac2c0c45b32e4a2887bcd22b6088'),
+    (670,1797671138936,'364a2b70b41e5c43531d5f85961983bccea4edfdca188bb5b5804e80543c7b2d','dc798408b71c6d2dd573a784235b33329240fdf2c5a9ee3e4c54bada88b22dde'),
+    (1133,1797671139171,'e258099877a0dfa862dd5ceb6874fed7650bfd2c8be2a10fe73abf73296ec40c','e2f5e0ac934e83f1354438b44c3f2b2085980bd12f9be81447bf869d66e2ff8f'),
+    (1217,1797671139176,'252b1f4fb0c859e1f5fe4dd3f39223ac31dff1968ab3d2b5930b6909e6d1777c','0b8e10f6e3c3c11010d2f5af97398a4847ed946965d1d412c6dc5203472ca384'),
+    (669,1797671138936,'c39b34b07c56a770a144d9e70885e6c6572898b1b3c3247442eeb0ebf46c4bdd','964d1acbaa7c9a1e138accf499c96339fcb0ddd04cebaa28e7a8a2aa253cbc69'),
+    (499,1797671138929,'0d9c1036396a6eea7542b26f6cc1ab5d87a9eb6ebf0ed4b3f68506fe6370f3ad','b8ec8cec91cb1c7112bddc9007c09ea1565c442a24737b1b4d3fd0e20c6af8bb'),
+    (675,1797671138936,'ad7894e56727e8e464501cba3428bc4b9cd6d76c84972d125c67abbffcd43394','482e487b81913fe1a04259ab391882c8f8c8443e5fefcd352826a0e013c89426'),
+    (676,1797671138936,'2df9c11f00c6e210dc03c9c36407ff90510786b3ee7ee4014a1b498ccf01b573','7b701c07919565c93bc57d23f743d5d1322adfa0465f33db21b55c075e0e4582'),
+    (1457,1797671139198,'4941ef25075264b2f3ebe92301dd939fdac2784b71e89a0e36e62efe253e8fae','6730cd1a3d0e694f0724028e5c30cb8719ee6e75a2b7bb5ccb941435272a5627'),
+    (1120,1797671139170,'2dc43d859714a78e509c0d7143436d2f896de5518e1837c78151c59ccd78bcf1','3530647de3c6dcada210330fc22c1c8869943cadc82f86d85fe25f3eab3a24fd'),
+    (1098,1797671139168,'a283a09aa25e74844adbaa72805adfee5de273ca179f93f31826cf2ad4dc9551','1f0071fe46918f7d68237bbc3b4115900e1d81b00f5ec257f759e9568bd8d539'),
+    (1492,1797671139200,'fc4b7fe2deccb9b00fc4268a37e49ce67cea6c565437a2aa2f10fa4e05e73576','82081762f251a7861d4220eb9552689b7da2a5a8d2196b060e36218e71240113'),
+    (791,1797671138940,'688c5f4544ba32269bdf95b5387be535021e0bc1ba4586001193539e9f97516c','f39418e405732cfa0fb48add255b15d2ebead838bccded661aa7cd7b3898ee9b'),
+    (1099,1797671139169,'8249f45e7acc37f4632d0a259fbec44a4ed875f9ba9f655e0c57b224d001a1f9','1a871ea9aa494aa2645b36dd9b28fa98072c23ef68c8e3593ed3be03e3e7e410'),
+    (1132,1797671139171,'9c2461755b69c4ab97fdebbf778d8d1282e65164f889ae51c6c255fe6d33f20e','072409b19f8ddaf07816f4411623fcf89feefde301180f38121124915d4bd31b'),
+    (506,1797671138930,'82fb7c4fde6827ccfd987210804c171ae64b63d57a85d87ce9141be93d8b3be0','2118b4ca00fc0726e2b189cede0e0456936411c1a70032b92de9ab8876efb5ab'),
+    (698,1797671138937,'35b6881cbce082875655c8510e6d5adfb6ff1a025b5cab18cb5a54f7b52589b6','3b36f5f06f0b878538e106e52167c7824c997f0b98d7c4ce08a5bb008395cf01'),
+    (1142,1797671139171,'51a7fa0dd59bfd6da269989ac286fec3b22d87ca00fea3eddf735ee72d2aa6ea','b1de66e035ea95fb4f64574cd1be60a89bdac654eaac552dd505b45d95f2bf60'),
+    (1123,1797671139170,'e2c4ba708d3aa844351a96f7b0cbce35807cd6d22e6a06738a2ea95340b5efcf','1cb8b572156ef77a364eb9f8393d5acb16c811e09055508de9695d3ceb74dbd3'),
+    (1128,1797671139170,'9c8b72e9309f1ca4a801e836ae3ee548e4fab5ba18437be41dbac15e14aa7c97','bd1eff38c251c275f99b265d2b1eff6b7729e0e6211d6f717d5c5dad78ed129c'),
+    (689,1797671138937,'17482f83e1fefdc3f919a4dd2dca465000169cc6c1d4b58489e402d97ea35302','462f8fa2875e7434645f06257f28c659cf8e59233cfe0e5f07e91c3db6b12bbf'),
+    (712,1797671138937,'db941cdbe670aa389c453044659f91692d535c7d46cdacfa15da2cd1054d3933','8c0bca88640d2cfe39302dbcc2a0f06d09ff834d8c549040bdd400cfe5e25df3'),
+    (1466,1797671139198,'cbe07980b1f4550e71361c041c8f378a123c61cebc1758c6e1b80a2e268275a5','4dab9bf47ada81fa9507799b077526a301e2cfbeea39cb95cc0c422e6724d2b2'),
+    (700,1797671138937,'d09c7c9bf091887d19f3626841229f5eb92570dcc4143e0aeb852077a452a4e7','fb373c51170ff2003eb1b8888f690732ba6a91f41b368b5bd3f1485130d767db'),
+    (865,1797671138943,'331f2b224b5242e4f8477beaac8e40f217f6d8d8381f2f02d7bcb17f282b8cb0','dd189e604a38cb2b357e65f4608563b1e39487c6730e4e0f8fe0bef6fbcf6e87'),
+    (1116,1797671139170,'f82a60e2bbf27d94e8721e47f2b4b031cfbd46b5601b4b93cbc8e7ce409d28ec','144bda2e59feb7880560121a2f78c86bccb84b792946d4cb66dda89cd83dc60c'),
+    (379,1797671138925,'b13dcbce453be76c60aae6d38f3d862a960a94b1bc5bd4cad2481f45e8797278','f570e6f76ecfd4bcd5b7c1242580b7dbf98e498a471ddcb0af4cc2dabfc63ebc'),
+    (692,1797671138937,'d5a73cda98793d9625523b9de8e2c91da69988a9fd8e14922ccc2af43d93db54','7bf81b59b9d3c4abb084e144384c56707ec72114822e72011e0b3d193747f23b'),
+    (1514,1797671139202,'dd0d4f009ccd8b20446938da00fde4d16ce9a707f7318dd1f54c3dafd7e07f28','03e28f61e53df01d06b4d041a05a2b39cac11027528f69ae1239c6825e1dfb64'),
+    (681,1797671138936,'059e21ce81f0da61457278b656bcfe20cb7893835fc6300381e34b9b3bb22219','64f8a92e9b91f48fe1d1b5fb5c9f5eb69b720b737960c0a13255d5a157522da9')
+), catalogue AS (
+  SELECT id, "updatedAt" AS version, status,
+    encode(sha256(convert_to(code,'UTF8')),'hex') AS code_sha,
+    encode(sha256(convert_to(name,'UTF8')),'hex') AS nom_sha
+  FROM public.products
+), bilan AS (
+  SELECT a.id, p.id IS NULL AS absente,
+    p.code_sha IS DISTINCT FROM a.code_sha AS code_different,
+    p.nom_sha IS DISTINCT FROM a.nom_sha AS nom_different,
+    p.version IS NULL AS sans_version, p.version = a.version AS identique,
+    p.version > a.version AS plus_recente, p.status IS DISTINCT FROM 'active' AS inactive,
+    EXISTS(SELECT FROM catalogue r WHERE r.code_sha=a.code_sha AND r.id<>a.id) AS autre_id
+  FROM attendu a LEFT JOIN catalogue p ON a.id=p.id
+)
+SELECT (SELECT count(*) FROM catalogue) AS catalogue,
+  count(*) FILTER(WHERE absente) AS absentes,
+  count(*) FILTER(WHERE NOT absente AND code_different) AS codes_differents,
+  count(*) FILTER(WHERE NOT absente AND nom_different) AS noms_differents,
+  count(*) FILTER(WHERE NOT absente AND inactive) AS inactives,
+  count(*) FILTER(WHERE autre_id) AS codes_autre_id,
+  count(*) FILTER(WHERE NOT absente AND sans_version) AS versions_nulles,
+  count(*) FILTER(WHERE identique) AS versions_identiques,
+  count(*) FILTER(WHERE plus_recente) AS versions_plus_recentes,
+  count(*) FILTER(WHERE NOT plus_recente AND NOT identique) AS versions_plus_anciennes,
+  (SELECT count(*) FROM public.stock s JOIN attendu a ON a.id=s."productId") AS soldes_existants,
+  (SELECT count(*) FROM public.lots l JOIN attendu a ON a.id=l."productId") AS lots_existants,
+  (SELECT count(*) FROM public.movements m JOIN attendu a ON a.id=m."productId") AS mouvements_existants,
+  (SELECT count(*) FROM ordivex_private.stock_operations WHERE id IN ('7bc9168634114bede4a0df281aea8699','528aeb3a5ea1bca45382c3026881b801','f4b98e68f40438fca9a71256ea83fd1e')) AS operations_recues
+FROM bilan;
+COMMIT;
