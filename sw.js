@@ -4,7 +4,7 @@
  */
 
 const CACHE_PREFIX = 'pharma-cache-' + self.registration.scope + '-v';
-const CACHE_NAME = CACHE_PREFIX + '9.13.15';
+const CACHE_NAME = CACHE_PREFIX + '9.13.16';
 // Lot 5 hardening (F13) : dérivé de CACHE_NAME plutôt qu'une constante
 // séparée, pour ne pas ajouter un 3e endroit à synchroniser manuellement à
 // chaque version (déjà CACHE_NAME + index.html ?v= + version.json).

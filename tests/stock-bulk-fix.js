@@ -126,6 +126,34 @@
     check(r2.failed.length === 0, 'Alignement applique');
     const s2 = await DB.readSnapshot(stores);
     check(s2.stock.find(s => s.productId === 9).quantity === 60, 'Regle aligner : solde ramene aux lots comme annonce');
+    // ── Tenue a l'echelle reelle ────────────────────────────────────────
+    // Kolikoro compte 763 ecarts. On verifie que le traitement les absorbe
+    // en bloc, sans echec et dans un delai supportable pour l'utilisateur.
+    const N = 800, base = 10000;
+    await edit(put => {
+      for (let i = 0; i < N; i++) {
+        const id = base + i;
+        put('products', product(id));
+        put('stock', balance(id, 10));           // solde 10, lots 25 : ecart
+        put('lots', lot(900000 + i, id, 25));
+      }
+    });
+    const planN = (await StockBulkFix.analyse()).plan;
+    check(planN.mismatch.length === N, 'Les ' + N + ' ecarts sont tous detectes');
+    let vus = 0, totalAnnonce = null, paquets = 0;
+    const depart = Date.now();
+    const rN = await StockBulkFix.apply(
+      { families: ['mismatch'], policy: 'preserve', note: 'Charge' }, planN,
+      (n, total) => { vus = n; totalAnnonce = total; paquets++; });
+    check(totalAnnonce === N && paquets > 1, 'Progression rapportee par paquets sur le bon total');
+    const duree = Date.now() - depart;
+    check(rN.failed.length === 0, 'Aucun echec sur ' + N + ' produits : ' + JSON.stringify(rN.failed.slice(0, 3)));
+    check(rN.ok.length === N, 'Les ' + N + ' produits sont corriges');
+    check(vus === N, 'Progression remontee jusqu au dernier produit');
+    check(duree < 45000, 'Traitement de ' + N + ' produits en ' + duree + ' ms');
+    const sN = await DB.readSnapshot(['stock']);
+    check(sN.stock.filter(s => s.productId >= base && s.quantity === 25).length === N,
+      'Les ' + N + ' soldes rejoignent leurs lots');
   } catch (error) { failures.push(error.stack || error.message); }
   await fetch('/results', { method: 'POST', body: JSON.stringify({ passed, failures }) });
 })();
