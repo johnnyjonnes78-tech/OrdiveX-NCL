@@ -1,5 +1,5 @@
 {
-  "version": "9.13.11",
-  "date": "2026-12-19",
-  "changelog": "Regroupement des envois, diagnostic des fiches refusées et repérage des anciens imports sans version serveur."
+  "version": "9.13.12",
+  "date": "2026-12-20",
+  "changelog": "Connexion et synchronisation ne sont plus jamais bloquees par le controle de poste (aucun appareil legitime ne doit etre refuse). Quatre boutons de correction de stock ajoutes dans Gestion des Stocks : ecart solde/lots, stock sans lot, stock orphelin sans fiche produit, lot a quantite invalide - chacun reserve a l'administrateur, trace et justifie. L'installation Supabase d'une pharmacie neuve n'active plus le registre de postes par defaut."
 }
