@@ -25,9 +25,14 @@ BEGIN;
 SET LOCAL lock_timeout = '3s';
 
 -- Garde-fou : un index unique sur stock("productId") est indispensable à la
--- fonction. Il échouerait sur une pharmacie ayant deux soldes pour un même
+-- fonction (sans lui elle lirait silencieusement l'une des deux lignes au
+-- hasard). Il échouerait sur une pharmacie ayant deux soldes pour un même
 -- produit, en laissant un message technique. On s'arrête ici avec une
--- consigne claire, sans rien avoir modifié.
+-- consigne exploitable, sans rien avoir modifié.
+--
+-- L'écran « Corriger les écarts » ne traite PAS ce cas : il signale les
+-- doublons mais les classe en vérification manuelle, car choisir la bonne
+-- ligne est une décision métier (les deux quantités ne s'additionnent jamais).
 DO $doublons$
 DECLARE n bigint;
 BEGIN
@@ -36,7 +41,7 @@ BEGIN
     GROUP BY "productId" HAVING count(*) > 1
   ) d;
   IF n > 0 THEN
-    RAISE EXCEPTION 'ARRET : % produit(s) ont plusieurs lignes de stock. Ouvrez Gestion des Stocks puis « Corriger les écarts » sur ces produits avant de relancer ce script. Aucune modification effectuée.', n;
+    RAISE EXCEPTION 'ARRET : % produit(s) ont plusieurs lignes de stock. Exécutez diagnostic_doublons_stock.sql (lecture seule) pour voir lesquels et comment les traiter, puis relancez ce script. Aucune modification effectuée.', n;
   END IF;
 END;
 $doublons$;
