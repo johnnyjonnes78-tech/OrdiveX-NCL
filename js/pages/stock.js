@@ -10,6 +10,22 @@ function buildStockRows(products, stockAll, lots, settings) {
   }));
 }
 
+// Définition unique de « expiration proche » / « déjà expiré », partagée par
+// le compteur et le filtre. Les deux divergeaient : le compteur additionnait
+// des LOTS (y compris vides ou déjà périmés) alors que la liste affiche des
+// PRODUITS ayant encore du stock et pas encore périmés — d'où un chiffre
+// annoncé bien supérieur au nombre de lignes réellement listées.
+function matchesExpiry(product, status) {
+  const matchesDate = value => {
+    const date = StockLedger.expiryDay(value);
+    if (!date) return false;
+    const days = UI.daysUntilExpiry(date);
+    return status === 'expired' ? days <= 0 : days > 0 && days <= 90;
+  };
+  return product.lots.some(l => l.quantity > 0 && matchesDate(l.expiryDate)) ||
+    (!product.nextLotExpiry && product.currentStock > 0 && matchesDate(product.expiryDate));
+}
+
 function stockDiagnostics(products, stocks, lots) {
   const rows = StockLedger.unlinked(products, stocks, lots);
   window._unlinkedStockRows = rows;
@@ -89,11 +105,8 @@ async function renderStock(container) {
   const uninitialized = stockData.filter(p => p.uninitialized).length;
   const lowStock = stockData.filter(p => p.currentStock > 0 && p.currentStock <= p.minStock).length;
 
-  const today = new Date();
-  const alertExpiry = lots.filter(l => {
-    const days = UI.daysUntilExpiry(l.expiryDate);
-    return l.status === 'active' && days !== null && days <= 90;
-  }).length;
+  const alertExpiry = stockData.filter(p => matchesExpiry(p, 'expiry')).length;
+  const expiredCount = stockData.filter(p => matchesExpiry(p, 'expired')).length;
 
   container.innerHTML = `
     <div class="page-header">
@@ -113,13 +126,14 @@ async function renderStock(container) {
     </div>
     <div id="stock-unlinked"></div>
     <div class="stats-bar">
-      <div class="stat-chip stat-blue" style="cursor:pointer" title="Tous les produits — clic pour retirer les filtres" onclick="resetStockFilters()"><span class="stat-val">${totalProducts}</span><span class="stat-label">Produits</span></div>
-      <div class="stat-chip stat-green" style="cursor:pointer" title="Produits avec du stock — clic pour filtrer" onclick="document.getElementById('stock-filter-status').value='instock';filterStock()"><span class="stat-val">${inStock}</span><span class="stat-label">En Stock</span></div>
-      <div class="stat-chip stat-orange" style="cursor:pointer" title="Stock bas — clic pour filtrer" onclick="document.getElementById('stock-filter-status').value='low';filterStock()"><span class="stat-val">${lowStock}</span><span class="stat-label">Stock Bas</span></div>
-      <div class="stat-chip stat-red" style="cursor:pointer" title="Stock enregistré à zéro" onclick="document.getElementById('stock-filter-status').value='confirmed';filterStock()"><span class="stat-val">${ruptures}</span><span class="stat-label">Ruptures confirmées</span></div>
-      <div class="stat-chip stat-purple" style="cursor:pointer" title="Expiration proche (<90j) — clic pour filtrer" onclick="document.getElementById('stock-filter-status').value='expiry';filterStock()"><span class="stat-val">${alertExpiry}</span><span class="stat-label">Exp. < 90j</span></div>
-      <div class="stat-chip stat-red" id="stock-mismatch" style="cursor:pointer;${mismatchCount ? '' : 'display:none'}" onclick="document.getElementById('stock-filter-status').value='mismatch';filterStock()"><span class="stat-val">${mismatchCount}</span><span class="stat-label">⚠ Incohérences</span></div>
-      <div class="stat-chip" id="stock-uninitialized" style="cursor:pointer" onclick="document.getElementById('stock-filter-status').value='uninitialized';filterStock()"><span class="stat-val">${uninitialized}</span><span class="stat-label">Sans stock initial</span></div>
+      <div class="stat-chip stat-blue" style="cursor:pointer" title="Tous les produits — clic pour retirer les filtres" onclick="resetStockFilters()"><span class="stat-val" id="stat-total">${totalProducts}</span><span class="stat-label">Produits</span></div>
+      <div class="stat-chip stat-green" style="cursor:pointer" title="Produits avec du stock — clic pour filtrer" onclick="document.getElementById('stock-filter-status').value='instock';filterStock()"><span class="stat-val" id="stat-instock">${inStock}</span><span class="stat-label">En Stock</span></div>
+      <div class="stat-chip stat-orange" style="cursor:pointer" title="Stock bas — clic pour filtrer" onclick="document.getElementById('stock-filter-status').value='low';filterStock()"><span class="stat-val" id="stat-low">${lowStock}</span><span class="stat-label">Stock Bas</span></div>
+      <div class="stat-chip stat-red" style="cursor:pointer" title="Stock enregistré à zéro" onclick="document.getElementById('stock-filter-status').value='confirmed';filterStock()"><span class="stat-val" id="stat-ruptures">${ruptures}</span><span class="stat-label">Ruptures confirmées</span></div>
+      <div class="stat-chip stat-purple" style="cursor:pointer" title="Produits encore en stock dont un lot expire dans moins de 90 jours — clic pour filtrer" onclick="document.getElementById('stock-filter-status').value='expiry';filterStock()"><span class="stat-val" id="stat-expiry">${alertExpiry}</span><span class="stat-label">Exp. < 90j</span></div>
+      <div class="stat-chip stat-red" id="stock-expired" style="cursor:pointer;${expiredCount ? '' : 'display:none'}" title="Produits encore en stock dont un lot est déjà périmé — clic pour filtrer" onclick="document.getElementById('stock-filter-status').value='expired';filterStock()"><span class="stat-val" id="stat-expired">${expiredCount}</span><span class="stat-label">Déjà expiré</span></div>
+      <div class="stat-chip stat-red" id="stock-mismatch" style="cursor:pointer;${mismatchCount ? '' : 'display:none'}" onclick="document.getElementById('stock-filter-status').value='mismatch';filterStock()"><span class="stat-val" id="stat-mismatch">${mismatchCount}</span><span class="stat-label">⚠ Incohérences</span></div>
+      <div class="stat-chip" id="stock-uninitialized" style="cursor:pointer" onclick="document.getElementById('stock-filter-status').value='uninitialized';filterStock()"><span class="stat-val" id="stat-uninitialized">${uninitialized}</span><span class="stat-label">Sans stock initial</span></div>
     </div>
 
     <!-- Filters -->
@@ -220,16 +234,7 @@ function filterStock() {
   else if (status === 'ok') data = data.filter(p => p.currentStock > p.minStock);
   else if (status === 'instock') data = data.filter(p => p.currentStock > 0);
   else if (status === 'mismatch') data = data.filter(p => p.stockMismatch || p.noLot);
-  else if (status === 'expiry' || status === 'expired') {
-    const matchesDate = value => {
-      const date = StockLedger.expiryDay(value);
-      if (!date) return false;
-      const days = UI.daysUntilExpiry(date);
-      return status === 'expired' ? days <= 0 : days > 0 && days <= 90;
-    };
-    data = data.filter(p => p.lots.some(l => l.quantity > 0 && matchesDate(l.expiryDate)) ||
-      (!p.nextLotExpiry && p.currentStock > 0 && matchesDate(p.expiryDate)));
-  }
+  else if (status === 'expiry' || status === 'expired') data = data.filter(p => matchesExpiry(p, status));
 
   if (location === 'rayon') data = data.filter(p => p.qtyRayon > 0);
   else if (location === 'reserve') data = data.filter(p => p.qtyReserve > 0);
@@ -1488,26 +1493,26 @@ window._softRefreshStock = async function() {
     window._stockData = stockData;
     
     // Update stats bar if it exists
-    const inStock = stockData.filter(p => p.currentStock > 0).length;
-    const ruptures = stockData.filter(p => p.confirmedZero).length;
-    const lowStock = stockData.filter(p => p.currentStock > 0 && p.currentStock <= p.minStock).length;
-    const alertExpiry = lots.filter(l => {
-      const days = UI.daysUntilExpiry(l.expiryDate);
-      return l.status === 'active' && days !== null && days <= 90;
-    }).length;
-    
-    const statsVals = document.querySelectorAll('.stats-bar .stat-val');
-    if (statsVals.length >= 7) {
-      statsVals[0].textContent = stockData.length;
-      const mismatch = stockData.filter(p => p.stockMismatch || p.noLot).length;
-      document.getElementById('stock-mismatch').style.display = mismatch ? '' : 'none';
-      statsVals[5].textContent = mismatch;
-      statsVals[6].textContent = stockData.filter(p => p.uninitialized).length;
-      statsVals[1].textContent = inStock;
-      statsVals[2].textContent = lowStock;
-      statsVals[3].textContent = ruptures;
-      statsVals[4].textContent = alertExpiry;
-    }
+    // Ciblage par identifiant : les index de position cassaient dès qu'un
+    // compteur était ajouté ou masqué. Mêmes définitions qu'au premier rendu.
+    const mismatch = stockData.filter(p => p.stockMismatch || p.noLot).length;
+    const expired = stockData.filter(p => matchesExpiry(p, 'expired')).length;
+    const setStat = (id, value) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = value;
+    };
+    setStat('stat-total', stockData.length);
+    setStat('stat-instock', stockData.filter(p => p.currentStock > 0).length);
+    setStat('stat-low', stockData.filter(p => p.currentStock > 0 && p.currentStock <= p.minStock).length);
+    setStat('stat-ruptures', stockData.filter(p => p.confirmedZero).length);
+    setStat('stat-expiry', stockData.filter(p => matchesExpiry(p, 'expiry')).length);
+    setStat('stat-expired', expired);
+    setStat('stat-mismatch', mismatch);
+    setStat('stat-uninitialized', stockData.filter(p => p.uninitialized).length);
+    const mismatchChip = document.getElementById('stock-mismatch');
+    if (mismatchChip) mismatchChip.style.display = mismatch ? '' : 'none';
+    const expiredChip = document.getElementById('stock-expired');
+    if (expiredChip) expiredChip.style.display = expired ? '' : 'none';
     
     if (typeof filterStock === 'function') {
       filterStock();
