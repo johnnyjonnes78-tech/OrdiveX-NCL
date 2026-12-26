@@ -316,6 +316,38 @@ const StockSync = (() => {
     return error;
   }
 
+  // Produits touchés par une opération. Le serveur vérifie la chaîne de
+  // mouvements produit par produit : deux opérations qui visent le même
+  // produit ne peuvent jamais être envoyées dans le désordre, alors que deux
+  // opérations sur des produits distincts sont indépendantes.
+  function entryProducts(entry) {
+    const changes = Array.isArray(entry.operation?.changes) ? entry.operation.changes : [];
+    const ids = new Set();
+    for (const change of changes) {
+      if (!change?.row || !protects(change.table)) continue;
+      const id = change.table === 'products' ? change.row.id : change.row.productId;
+      if (validId(id)) ids.add(id);
+    }
+    return ids;
+  }
+
+  // Coupure réseau ou serveur injoignable. Inutile d'insister sur les
+  // opérations suivantes, et l'envoi des autres tables échouera aussi.
+  function connectivityFailure(error) {
+    if (error?.code === 'TIMEOUT') return true;
+    return /timeout|failed to fetch|networkerror|network_offline|load failed/i
+      .test(String(error?.message || ''));
+  }
+
+  // Panne globale : ne se corrige pas en passant à l'opération suivante (sur
+  // une coupure, chaque tentative coûterait 30 s de plus). Arrête la file.
+  // À l'inverse d'une coupure, une fonction absente ou un poste refusé
+  // n'empêche pas les autres tables de partir : voir db.js.
+  function globalFailure(error) {
+    if (connectivityFailure(error) || error?.code === 'PGRST202') return true;
+    return /poste non autoris|fonction serveur/i.test(String(error?.message || ''));
+  }
+
   // Uniquement après un refus explicite. Comparer des versions techniques,
   // sans télécharger le catalogue ni remplacer la base du ticket refusé.
   async function inspectRefusal(sb, entry) {
@@ -369,18 +401,47 @@ const StockSync = (() => {
       if (!project || entries.some(entry => !entry.project || entry.project !== project)) {
         throw new Error('Projet de stock absent ou différent. Les opérations restent sur cette caisse.');
       }
+      // Une opération en échec ne condamne plus la file entière. Avant, la
+      // première erreur sortait de la boucle ET faisait avorter tout l'envoi
+      // (y compris les ventes, patients et réglages, voir db.js) : une seule
+      // fiche en conflit immobilisait indéfiniment le stock d'un poste, et la
+      // donnée ne quittait jamais la caisse d'origine. Désormais seules les
+      // opérations suivantes visant LES MÊMES produits sont reportées.
+      const blocked = new Set();
+      let pendingError = null;
       for (const entry of entries) {
-        const age = Date.now() - entry.productRefusal?.at;
-        if (!isManual && age >= 0 && age < productRetryDelay) throw productRefusal(true);
-        const { data, error } = await _withTimeout(sb.rpc('ordivex_stock_apply', { p_op: entry.operation }), 30000);
-        if (error?.message === 'Document absent ou modifié (products)') {
-          const info = await inspectRefusal(sb, entry).catch(() => ({ at: Date.now() }));
-          await rememberRefusal(entry, info).catch(() => console.warn('[Stock] Diagnostic non enregistré.'));
-          throw productRefusal(false);
+        const touched = entryProducts(entry);
+        if (blocked.size && [...touched].some(id => blocked.has(id))) continue;
+        try {
+          const age = Date.now() - entry.productRefusal?.at;
+          if (!isManual && age >= 0 && age < productRetryDelay) throw productRefusal(true);
+          const { data, error } = await _withTimeout(sb.rpc('ordivex_stock_apply', { p_op: entry.operation }), 30000);
+          if (error?.message === 'Document absent ou modifié (products)') {
+            const info = await inspectRefusal(sb, entry).catch(() => ({ at: Date.now() }));
+            await rememberRefusal(entry, info).catch(() => console.warn('[Stock] Diagnostic non enregistré.'));
+            throw productRefusal(false);
+          }
+          if (error) {
+            const failure = new Error(error.message || 'Envoi de stock interrompu.');
+            if (error.code) failure.code = error.code;
+            throw failure;
+          }
+          await acknowledge(entry, data);
+        } catch (error) {
+          // Signaler en priorité une vraie erreur plutôt qu'une simple attente.
+          if (!pendingError || (pendingError.deferred && !error.deferred)) pendingError = error;
+          if (globalFailure(error)) {
+            // Marque lue par db.js : seule une coupure doit faire avorter
+            // l'envoi des autres tables.
+            if (connectivityFailure(error)) error.stockOffline = true;
+            throw error;
+          }
+          // Une opération sans produit identifiable (inventaire sans écart)
+          // n'immobilise qu'elle-même : rien à inscrire dans la liste.
+          for (const id of touched) blocked.add(id);
         }
-        if (error) throw new Error(error.message || 'Envoi de stock interrompu.');
-        await acknowledge(entry, data);
       }
+      if (pendingError) throw pendingError;
       return entries.length;
     } catch (error) {
       if (!error.deferred) {
@@ -398,14 +459,10 @@ const StockSync = (() => {
   // notes de vente et données du patient ne doivent pas sortir du registre.
   function describePending(entry, project) {
     const changes = Array.isArray(entry.operation?.changes) ? entry.operation.changes : [];
-    const productIds = new Set();
+    const productIds = entryProducts(entry);
     const tables = new Set();
     for (const change of changes) {
-      if (!change?.row) continue;
-      tables.add(change.table);
-      if (!protects(change.table)) continue;
-      const id = change.table === 'products' ? change.row.id : change.row.productId;
-      if (validId(id)) productIds.add(id);
+      if (change?.row) tables.add(change.table);
     }
     const sale = changes.find(c => c?.table === 'sales');
     const label = tables.has('returns') ? 'Retour'
@@ -429,6 +486,34 @@ const StockSync = (() => {
       }
     }
     return detail;
+  }
+
+  // Lecture légère destinée à l'indicateur permanent : ne lit QUE la file
+  // d'envoi, là où inspectLocal relit tout le stock (produits, lots,
+  // mouvements) et ne peut donc pas tourner à cadence régulière.
+  // Sert à répondre à une seule question : « une écriture attend-elle depuis
+  // trop longtemps, et sur quels produits ? »
+  async function pendingAlert() {
+    const { syncQueue } = await DB.readSnapshot(['syncQueue']);
+    const pending = syncQueue.filter(entry => entry.status === 'stock_pending');
+    if (!pending.length) return null;
+    let oldest = null;
+    const productIds = new Set();
+    let refused = false;
+    for (const entry of pending) {
+      const at = Number.isSafeInteger(entry.createdAt) ? entry.createdAt : null;
+      if (at !== null && (oldest === null || at < oldest)) oldest = at;
+      if (entry.productRefusal) refused = true;
+      for (const id of entryProducts(entry)) productIds.add(id);
+    }
+    return {
+      count: pending.length,
+      oldest,
+      ageHours: oldest === null ? null : Math.floor((Date.now() - oldest) / 3600000),
+      productCount: productIds.size,
+      products: [...productIds].slice(0, 5),
+      refused,
+    };
   }
 
   // Contrôle à la demande dans une seule transaction de lecture. La file
@@ -510,5 +595,5 @@ const StockSync = (() => {
     return report;
   }
 
-  return { protects, merge, send, warn, flush, pendingOperations, inspectLocal };
+  return { protects, merge, send, warn, flush, pendingOperations, pendingAlert, inspectLocal };
 })();

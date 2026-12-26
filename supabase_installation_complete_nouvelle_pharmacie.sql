@@ -1,5 +1,16 @@
--- OrdiveX — INSTALLATION COMPLÈTE 9.13.9 sur un projet Supabase NEUF
--- Pour une pharmacie existante, utiliser uniquement supabase_mise_a_jour_pharmacie_existante_9_13_8.sql.
+-- OrdiveX — INSTALLATION COMPLÈTE 9.13.17 sur un projet Supabase NEUF
+--
+-- CE FICHIER EST COMPLET : une pharmacie neuve n'a AUCUNE migration à exécuter
+-- après lui. Il se termine par un diagnostic des prérequis dont les 5 contrôles
+-- doivent tous valoir OK.
+--
+-- POUR UNE PHARMACIE DÉJÀ EN SERVICE, ne pas exécuter ce fichier. Exécuter, dans
+-- cet ordre, uniquement ce que le diagnostic réclame :
+--   1. diagnostic_prerequis_9_13_17.sql        (lecture seule — donne le verdict)
+--   2. migration_caisse_colonnes_9_13_17.sql   (FICHIER À MIGRER en 9.13.17)
+--   3. supabase_mise_a_jour_pharmacie_existante_9_13_8.sql  (si la fonction de
+--      stock ordivex_stock_apply est signalée MANQUANTE)
+--
 -- Initialiser le premier compte administrateur avant les connexions des employés.
 -- Voir GUIDE_INSTALLATION_NOUVELLE_PHARMACIE.md.
 -- Généré avec node tests/prepare-supabase.cjs --write
@@ -1304,6 +1315,20 @@ ALTER TABLE invoices ADD COLUMN IF NOT EXISTS "paidDate" TEXT;
 ALTER TABLE "cashRegister" ADD COLUMN IF NOT EXISTS category TEXT;
 
 -- ───────────────────────────────────────────────────────────────
+-- 4b. TABLE : cashRegister — détail des mouvements manuels (9.13.17)
+-- ───────────────────────────────────────────────────────────────
+-- La Caisse, le module RH, le POS, les Dossiers Patients et les Assurances
+-- écrivent ces champs à chaque mouvement de caisse. Sans ces colonnes, la
+-- synchronisation les supprimait silencieusement : une sortie de caisse
+-- arrivait sur les autres postes sans sa catégorie, sans son libellé et sans
+-- l'employé concerné. Voir migration_caisse_colonnes_9_13_17.sql pour les
+-- pharmacies déjà en service.
+ALTER TABLE "cashRegister" ADD COLUMN IF NOT EXISTS "subCategory" TEXT;
+ALTER TABLE "cashRegister" ADD COLUMN IF NOT EXISTS description TEXT;
+ALTER TABLE "cashRegister" ADD COLUMN IF NOT EXISTS "employeeId" BIGINT;
+ALTER TABLE "cashRegister" ADD COLUMN IF NOT EXISTS "createdAt" BIGINT;
+
+-- ───────────────────────────────────────────────────────────────
 -- 5. TABLE : app_users — acceptation des Conditions d'Utilisation
 -- ───────────────────────────────────────────────────────────────
 ALTER TABLE "app_users" ADD COLUMN IF NOT EXISTS "termsAccepted" BOOLEAN DEFAULT FALSE;
@@ -1390,12 +1415,31 @@ REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, anon;
 -- (ordivex_private.terminals) et la fonction de diagnostic sont créés, mais
 -- AUCUNE politique restrictive n'est appliquée aux tables métier : enforced
 -- reste toujours false, et le client (js/db.js, _checkSyncAccess) n'interroge
--- de toute façon plus ce statut pour bloquer quoi que ce soit. Les fonctions
--- ordivex_stock_apply (RPC de synchro atomique) et ordivex_employee_login
--- (connexion employé serveur) ne sont PAS installées ici : le client les
--- appelle uniquement si elles existent, et leur propre contrôle interne
--- ("Poste non autorisé") bloquerait la synchro indépendamment du client tant
--- qu'aucun poste n'est enregistré. Voir migration_acces_9_13_8.sql,
+-- de toute façon plus ce statut pour bloquer quoi que ce soit.
+--
+-- ordivex_employee_login (connexion employé serveur) n'est PAS installée : le
+-- client ne l'appelle que si elle existe (js/db.js gère PGRST202 sur
+-- ordivex_terminal_status et retombe sur la session locale).
+--
+-- ordivex_stock_apply (RPC de synchro atomique du stock) est en revanche
+-- INDISPENSABLE, contrairement à ce que supposait la version du 20/12/2026 de
+-- ce script. Le client ne vérifie PAS son existence : StockLedger.commit
+-- empile systématiquement une opération 'stock_pending' et tamponne les lignes
+-- avec _stockOp, ce qui les exclut du push REST générique (js/db.js,
+-- storesToSync) ; StockSync.flush appelle alors la fonction sans garde
+-- (js/stock-sync.js) et son erreur n'est pas rattrapée (js/db.js, appel juste
+-- après _checkSyncAccess). Sans la fonction, la PREMIÈRE réception ou vente
+-- interrompt TOUTE la synchronisation de la pharmacie — stock, mais aussi
+-- ventes, patients et caisse — et les opérations restent bloquées en file.
+-- Vérifié le 23/12/2026 en rejouant la file contre un projet sans la fonction.
+-- C'est ce que rappelle aussi supabase_desactiver_controle_poste.sql pour les
+-- pharmacies existantes, où la fonction est explicitement conservée.
+--
+-- Elle est donc installée ici, mais ordivex_private.terminal_allowed() renvoie
+-- true en permanence : ni son contrôle interne ("Poste non autorisé") ni la
+-- politique ordivex_receipt ne peuvent bloquer un poste. Tout le reste de la
+-- fonction (atomicité, contrôle des soldes, des lots et de l'historique) est
+-- conservé intact. Voir migration_acces_9_13_8.sql,
 -- activation_acces_9_13_8.sql, migration_stock_9_13_8.sql et
 -- migration_connexion_employes_9_13_9.sql si ce modèle doit être réactivé un
 -- jour — il faudra alors aussi rétablir le contrôle côté client.
@@ -1415,12 +1459,14 @@ DROP POLICY IF EXISTS ordivex_self ON ordivex_private.terminals;
 CREATE POLICY ordivex_self ON ordivex_private.terminals FOR SELECT TO authenticated
   USING (user_id = (SELECT auth.uid()) AND enabled);
 
+-- Forme permissive volontaire (voir l'en-tête de cette partie) : aucun poste
+-- n'est bloqué, y compris par le contrôle interne de ordivex_stock_apply.
+-- Forme restrictive d'origine, à rétablir si le modèle est réactivé :
+--   SELECT EXISTS (SELECT 1 FROM ordivex_private.terminals
+--     WHERE user_id = (SELECT auth.uid()) AND enabled);
 CREATE OR REPLACE FUNCTION ordivex_private.terminal_allowed()
 RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path = ''
-AS $allowed$
-  SELECT EXISTS (SELECT 1 FROM ordivex_private.terminals
-    WHERE user_id = (SELECT auth.uid()) AND enabled);
-$allowed$;
+AS $allowed$ SELECT true $allowed$;
 REVOKE ALL ON FUNCTION ordivex_private.terminal_allowed() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION ordivex_private.terminal_allowed() TO authenticated;
 
@@ -1494,13 +1540,339 @@ ALTER TABLE public.sales ADD COLUMN IF NOT EXISTS "paymentDetails" jsonb;
 CREATE UNIQUE INDEX IF NOT EXISTS ordivex_stock_product ON public.stock ("productId");
 CREATE INDEX IF NOT EXISTS ordivex_lots_product ON public.lots ("productId");
 
+-- RPC de synchro atomique du stock, reprise telle quelle de
+-- migration_stock_9_13_8.sql, SANS son bloc de garde qui exigeait les
+-- politiques RESTRICTIVE (ordivex_stock_insert / ordivex_stock_update) : ces
+-- politiques ne sont pas appliquées ici et aucun poste n'est filtré.
+CREATE TABLE IF NOT EXISTS ordivex_private.stock_operations (
+  id text PRIMARY KEY,
+  digest bytea NOT NULL,
+  receipt jsonb NOT NULL,
+  committed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+REVOKE ALL ON ordivex_private.stock_operations FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT ON ordivex_private.stock_operations TO authenticated;
+ALTER TABLE ordivex_private.stock_operations ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS ordivex_receipt ON ordivex_private.stock_operations;
+CREATE POLICY ordivex_receipt ON ordivex_private.stock_operations FOR ALL TO authenticated
+  USING ((SELECT ordivex_private.terminal_allowed()))
+  WITH CHECK ((SELECT ordivex_private.terminal_allowed()) AND current_setting('ordivex.stock_apply',true) = 'on');
+
+-- Les droits et politiques des tables métier s'appliquent à l'appelant.
+-- Une transaction PostgreSQL par pièce, y compris ses lots et ses mouvements.
+CREATE OR REPLACE FUNCTION public.ordivex_stock_apply(p_op jsonb)
+RETURNS jsonb
+LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $stock$
+DECLARE
+  op_id text := p_op->>'id';
+  fingerprint bytea := sha256(convert_to(p_op::text, 'UTF8'));
+  prior ordivex_private.stock_operations%ROWTYPE;
+  changes jsonb := p_op->'changes';
+  change jsonb;
+  item jsonb;
+  base jsonb;
+  old_row jsonb;
+  receipt jsonb := '[]';
+  relation_name text;
+  fields text;
+  affected integer;
+  pid bigint;
+  product_ids bigint[];
+  head bigint;
+  expected_head bigint;
+  balance integer;
+  expected integer;
+  n integer;
+  delta integer;
+  revision bigint;
+  previous public.movements%ROWTYPE;
+  line public.stock%ROWTYPE;
+  m jsonb;
+  patches jsonb := '{}';
+  current_lot public.lots%ROWTYPE;
+  total bigint;
+  lot_count bigint;
+BEGIN
+  IF NOT ordivex_private.terminal_allowed() THEN
+    RAISE EXCEPTION 'Poste non autorisé' USING ERRCODE = '42501';
+  END IF;
+  IF op_id IS NULL OR op_id !~ '^[0-9a-f]{32}$' OR jsonb_typeof(changes) IS DISTINCT FROM 'array'
+     OR jsonb_array_length(changes) = 0 THEN
+    RAISE EXCEPTION 'Opération de stock invalide';
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended(op_id, 1977));
+  SELECT * INTO prior FROM ordivex_private.stock_operations WHERE id = op_id;
+  IF FOUND THEN
+    IF prior.digest <> fingerprint THEN RAISE EXCEPTION 'Identifiant réutilisé avec un contenu différent'; END IF;
+    RETURN prior.receipt;
+  END IF;
+
+  -- Même ordre pour tous les paniers, même lorsque les lignes arrivent en sens inverse.
+  SELECT array_agg(DISTINCT product_id ORDER BY product_id) INTO product_ids
+  FROM (
+    SELECT CASE WHEN c->>'table' = 'products' THEN (c->'row'->>'id')::bigint
+                ELSE (c->'row'->>'productId')::bigint END AS product_id
+    FROM jsonb_array_elements(changes) c
+  ) ids WHERE product_id IS NOT NULL;
+  IF product_ids IS NULL THEN
+    -- Un inventaire sans correction ne touche aucun article. Accepter
+    -- uniquement la création de cette pièce, sans autre écriture ni solde.
+    IF jsonb_array_length(changes) <> 1 OR changes->0->>'table' IS DISTINCT FROM 'inventories'
+       OR changes->0->'base' IS DISTINCT FROM 'null'::jsonb
+       OR coalesce(changes->0->'row'->>'status','') NOT IN ('validated_only','validated_adjusted')
+       OR jsonb_typeof(changes->0->'row'->'items') IS DISTINCT FROM 'array'
+       OR coalesce(p_op->'absolute','[]'::jsonb) <> '[]'::jsonb
+    THEN RAISE EXCEPTION 'Produit absent'; END IF;
+    product_ids := ARRAY[]::bigint[];
+  END IF;
+  -- Limité à la transaction courante. Une erreur annule aussi ce réglage.
+  PERFORM set_config('ordivex.stock_apply', 'on', true);
+  FOREACH pid IN ARRAY product_ids LOOP
+    PERFORM pg_advisory_xact_lock(pid);
+    SELECT * INTO line FROM public.stock WHERE "productId" = pid FOR UPDATE;
+    IF NOT EXISTS (SELECT 1 FROM public.products WHERE id = pid) AND
+       (line.id IS NOT NULL OR EXISTS (SELECT 1 FROM public.lots WHERE "productId" = pid)) THEN
+      RAISE EXCEPTION 'Stock sans fiche à rapprocher avant création (%)', pid;
+    END IF;
+    SELECT c INTO change FROM jsonb_array_elements(changes) c
+      WHERE c->>'table' = 'stock' AND (c->'row'->>'productId')::bigint = pid;
+    IF NOT FOUND THEN
+      IF EXISTS (SELECT 1 FROM jsonb_array_elements(changes) c WHERE c->>'table' = 'movements'
+                 AND (c->'row'->>'productId')::bigint = pid AND (c->'row'->>'quantity')::int <> 0)
+      THEN RAISE EXCEPTION 'Mouvement sans stock'; END IF;
+      CONTINUE;
+    END IF;
+    base := change->'base';
+    item := change->'row';
+    IF line.id IS DISTINCT FROM (CASE WHEN base = 'null'::jsonb THEN NULL::bigint ELSE (item->>'id')::bigint END)
+        OR (line.id IS NOT NULL AND line.quantity IS NULL) THEN
+      RAISE EXCEPTION 'Identité du stock modifiée (%)', pid;
+    END IF;
+    balance := coalesce(line.quantity, 0);
+    expected := coalesce((base->>'quantity')::int, 0);
+    head := line."lastMovementId";
+    expected_head := (base->>'lastMovementId')::bigint;
+    revision := coalesce(line."updatedAt", 0);
+    IF (p_op->'absolute') @> to_jsonb(pid) AND (balance <> expected OR head IS DISTINCT FROM expected_head) THEN
+      RAISE EXCEPTION 'Inventaire obsolète (%)', pid;
+    END IF;
+    -- Toute différence antérieure doit elle-même être justifiée jusqu'au solde connu.
+    n := balance;
+    WHILE head IS DISTINCT FROM expected_head LOOP
+      SELECT * INTO previous FROM public.movements WHERE id = head AND "productId" = pid;
+      IF NOT FOUND OR previous."stockAfter" IS DISTINCT FROM n OR previous."stockBefore" IS NULL
+         OR previous."stockBefore" + previous.quantity IS DISTINCT FROM n
+         OR previous."updatedAt" IS NULL OR previous."updatedAt" > revision THEN
+        RAISE EXCEPTION 'Historique de stock incomplet (%)', pid;
+      END IF;
+      n := previous."stockBefore";
+      head := previous."previousMovementId";
+      revision := previous."updatedAt" - 1;
+    END LOOP;
+    IF n <> expected THEN RAISE EXCEPTION 'Solde antérieur injustifié (%)', pid; END IF;
+    head := line."lastMovementId";
+    revision := coalesce(line."updatedAt", 0);
+    FOR m IN SELECT c->'row' FROM jsonb_array_elements(changes) c
+        WHERE c->>'table' = 'movements' AND (c->'row'->>'productId')::bigint = pid LOOP
+      delta := (m->>'quantity')::int;
+      IF delta IS NULL OR (m->>'stockBefore')::int IS DISTINCT FROM expected
+          OR (m->>'stockAfter')::int IS DISTINCT FROM expected + delta THEN
+        RAISE EXCEPTION 'Variation de stock invalide (%)', pid;
+      END IF;
+      expected := expected + delta;
+      IF balance + delta < 0 THEN RAISE EXCEPTION 'Stock insuffisant (%)', pid; END IF;
+      revision := greatest(revision + 1, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint);
+      patches := patches || jsonb_build_object(m->>'id', jsonb_build_object(
+        'stockBefore', balance, 'stockAfter', balance + delta, 'previousMovementId', head,
+        'date', to_char(to_timestamp(revision / 1000.0) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+        'note', regexp_replace(m->>'note', 'Stock [0-9]+ → [0-9]+$', format('Stock %s → %s', balance, balance + delta)),
+        'updatedAt', revision));
+      balance := balance + delta;
+      head := (m->>'id')::bigint;
+    END LOOP;
+    IF head IS NULL OR head IS DISTINCT FROM (item->>'lastMovementId')::bigint
+       OR expected IS DISTINCT FROM (item->>'quantity')::int THEN
+      RAISE EXCEPTION 'Mouvement final manquant (%)', pid;
+    END IF;
+    patches := patches || jsonb_build_object('s' || pid, jsonb_build_object(
+      'quantity', balance, 'lastMovementId', head, 'updatedAt', revision, 'lastUpdated', revision));
+  END LOOP;
+
+  FOR change IN SELECT value FROM jsonb_array_elements(changes) LOOP
+    relation_name := change->>'table';
+    item := change->'row';
+    base := change->'base';
+    IF relation_name IS NULL OR relation_name NOT IN ('products','sales','saleItems','stock','lots',
+        'movements','invoices','purchaseOrders','returns','cashRegister','auditLog','inventories','inventoryAdjustments')
+        OR (item->>'id')::bigint IS NULL OR (item->>'updatedAt')::bigint IS NULL
+        OR (relation_name IN ('lots','stock','movements','saleItems') AND item->>'productId' IS NULL)
+        OR base IS NULL THEN RAISE EXCEPTION 'Ligne de stock invalide'; END IF;
+
+    IF relation_name = 'stock' THEN
+      item := item || (patches->('s' || (item->>'productId')));
+      IF base <> 'null'::jsonb THEN
+        item := jsonb_build_object('id', item->'id', 'productId', item->'productId') ||
+                (patches->('s' || (item->>'productId')));
+      END IF;
+    ELSIF relation_name = 'movements' THEN
+      IF base <> 'null'::jsonb THEN RAISE EXCEPTION 'Mouvement déjà enregistré'; END IF;
+      item := item || coalesce(patches->(item->>'id'), '{}'::jsonb);
+    ELSIF relation_name = 'lots' AND base <> 'null'::jsonb THEN
+      SELECT * INTO current_lot FROM public.lots WHERE id = (item->>'id')::bigint FOR UPDATE;
+      IF NOT FOUND OR current_lot."productId" IS DISTINCT FROM (item->>'productId')::bigint
+        OR current_lot.status IS DISTINCT FROM base->>'status'
+        OR coalesce(current_lot.location,'rayon') <> coalesce(base->>'location','rayon')
+        OR current_lot."expiryDate" IS DISTINCT FROM base->>'expiryDate'
+      THEN RAISE EXCEPTION 'Lot modifié ou indisponible'; END IF;
+      n := current_lot.quantity + (item->>'quantity')::int - (base->>'quantity')::int;
+      IF n < 0 OR n IS NULL THEN RAISE EXCEPTION 'Lot insuffisant'; END IF;
+      IF current_lot.quantity <> (base->>'quantity')::int AND (
+          item->>'status' IS DISTINCT FROM base->>'status' OR
+          item->>'location' IS DISTINCT FROM base->>'location' OR
+          item->>'expiryDate' IS DISTINCT FROM base->>'expiryDate') THEN
+        RAISE EXCEPTION 'Modification de lot concurrente';
+      END IF;
+      revision := greatest(coalesce(current_lot."updatedAt",0) + 1, (item->>'updatedAt')::bigint);
+      item := item || jsonb_build_object('quantity', n, 'updatedAt', revision);
+    ELSIF base <> 'null'::jsonb THEN
+      EXECUTE format('SELECT to_jsonb(t) FROM public.%I t WHERE id = $1 FOR UPDATE', relation_name)
+        INTO old_row USING (item->>'id')::bigint;
+      IF old_row IS NULL OR (old_row->>'updatedAt')::bigint IS DISTINCT FROM (base->>'version')::bigint THEN
+        RAISE EXCEPTION 'Document absent ou modifié (%)', relation_name;
+      END IF;
+    END IF;
+
+    -- Identifiants SQL issus exclusivement de la liste ci-dessus et du catalogue.
+    -- Les colonnes absentes de la requête conservent leurs valeurs par défaut.
+    SELECT string_agg(quote_ident(attname), ',' ORDER BY attnum) INTO fields
+      FROM pg_attribute WHERE attrelid = format('public.%I', relation_name)::regclass
+      AND attnum > 0 AND NOT attisdropped AND attgenerated = '' AND item ? attname::text;
+    IF base = 'null'::jsonb THEN
+      EXECUTE format('INSERT INTO public.%1$I (%2$s) SELECT %2$s FROM jsonb_populate_record(NULL::public.%1$I, $1)',
+          relation_name, fields) USING item;
+    ELSE
+      EXECUTE format('UPDATE public.%1$I SET (%2$s) = (SELECT %2$s FROM jsonb_populate_record(NULL::public.%1$I, $1)) WHERE id = $2',
+          relation_name, fields) USING item, (item->>'id')::bigint;
+    END IF;
+    GET DIAGNOSTICS affected = ROW_COUNT;
+    IF affected <> 1 THEN RAISE EXCEPTION 'Écriture non confirmée (%)', relation_name; END IF;
+    -- Ne pas dupliquer les données des patients dans les reçus.
+    IF relation_name NOT IN ('stock','movements','lots') THEN
+      item := jsonb_strip_nulls(jsonb_build_object('id',item->'id','productId',item->'productId','updatedAt',item->'updatedAt'));
+    END IF;
+    receipt := receipt || jsonb_build_array(item);
+  END LOOP;
+
+  FOREACH pid IN ARRAY product_ids LOOP
+    IF NOT EXISTS (SELECT 1 FROM public.products WHERE id = pid) THEN RAISE EXCEPTION 'Produit absent (%)', pid; END IF;
+    IF EXISTS (SELECT 1 FROM jsonb_array_elements(changes) c WHERE c->>'table' IN ('lots','stock')
+               AND (c->'row'->>'productId')::bigint = pid) THEN
+      SELECT count(*), coalesce(sum(quantity) FILTER (WHERE status IN ('active','blocked','recalled')),0)
+        INTO lot_count,total FROM public.lots WHERE "productId" = pid;
+      SELECT quantity INTO balance FROM public.stock WHERE "productId" = pid;
+      IF lot_count > 0 AND total IS DISTINCT FROM balance THEN RAISE EXCEPTION 'Écart stock et lots (%)', pid; END IF;
+    END IF;
+  END LOOP;
+  receipt := jsonb_build_object('id',op_id,'rows',receipt);
+  INSERT INTO ordivex_private.stock_operations(id,digest,receipt) VALUES (op_id,fingerprint,receipt);
+  PERFORM set_config('ordivex.stock_apply', 'off', true);
+  RETURN receipt;
+END;
+$stock$;
+
+REVOKE ALL ON FUNCTION public.ordivex_stock_apply(jsonb) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.ordivex_stock_apply(jsonb) TO authenticated;
+
 NOTIFY pgrst, 'reload schema';
 
--- Vérification : controle_actif doit valoir false, et les deux fonctions
--- avancées (stock_apply, employee_login) ne doivent pas exister sur une
--- pharmacie neuve.
+-- Vérification attendue sur une pharmacie neuve :
+--   postes_enregistres      = 0     (registre créé mais vide)
+--   controle_actif          = false (aucune politique restrictive)
+--   fonction_stock_presente = true  (INDISPENSABLE — sans elle, la première
+--                                    réception bloque toute la synchro)
+--   connexion_employes      = false (le client ne l'appelle que si elle existe)
 SELECT (SELECT count(*) FROM ordivex_private.terminals WHERE enabled) AS postes_enregistres,
   (public.ordivex_terminal_status()->>'enforced')::boolean AS controle_actif,
   to_regprocedure('public.ordivex_stock_apply(jsonb)') IS NOT NULL AS fonction_stock_presente,
   to_regprocedure('public.ordivex_employee_login(text,text,text)') IS NOT NULL AS connexion_employes;
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- DIAGNOSTIC FINAL DES PRÉREQUIS 9.13.17
+-- Même requête que diagnostic_prerequis_9_13_17.sql, exécutable seul sur une
+-- pharmacie déjà en service pour savoir ce qu'il lui reste à migrer.
+-- Ici, elle confirme que l'installation est complète : les 5 contrôles doivent
+-- tous valoir OK. Lecture seule, aucune donnée consultée — uniquement le
+-- catalogue du schéma et les droits.
+-- ═══════════════════════════════════════════════════════════════════════════
+WITH attendu(nom) AS (
+  VALUES ('products'),('stock'),('lots'),('movements'),('suppliers'),('purchaseOrders'),
+         ('sales'),('saleItems'),('patients'),('prescriptions'),('alerts'),('cashRegister'),
+         ('auditLog'),('settings'),('app_users'),('returns'),('invoices'),('shifts'),
+         ('prep_transfers'),('insurances'),('insurancePayments'),('stockValueSnapshots'),
+         ('inventories'),('inventoryAdjustments')
+),
+tables_absentes AS (
+  SELECT string_agg(nom, ', ' ORDER BY nom) AS liste
+  FROM attendu WHERE to_regclass(format('public.%I', nom)) IS NULL
+),
+sans_droits AS (
+  SELECT string_agg(nom, ', ' ORDER BY nom) AS liste
+  FROM attendu
+  WHERE to_regclass(format('public.%I', nom)) IS NOT NULL
+    AND NOT has_table_privilege('authenticated', format('public.%I', nom), 'SELECT')
+),
+colonne AS (
+  SELECT column_name FROM information_schema.columns
+  WHERE table_schema = 'public' AND table_name = 'cashRegister'
+)
+SELECT * FROM (
+  SELECT 1 AS ordre, 'Fonction de stock (ordivex_stock_apply)' AS controle,
+    CASE WHEN to_regprocedure('public.ordivex_stock_apply(jsonb)') IS NOT NULL
+      THEN 'OK' ELSE 'MANQUANT' END AS etat,
+    CASE WHEN to_regprocedure('public.ordivex_stock_apply(jsonb)') IS NOT NULL
+      THEN 'Le stock se synchronise.'
+      ELSE 'BLOQUANT POUR LE STOCK : executer migration_stock_9_13_8.sql. '
+        || 'Le reste (ventes, patients, reglages) se synchronise malgre tout depuis 9.13.17.'
+    END AS action
+  UNION ALL
+  SELECT 2, 'Categorie des mouvements de caisse (cashRegister.category)',
+    CASE WHEN EXISTS (SELECT 1 FROM colonne WHERE column_name = 'category')
+      THEN 'OK' ELSE 'MANQUANT' END,
+    CASE WHEN EXISTS (SELECT 1 FROM colonne WHERE column_name = 'category')
+      THEN 'Les journaux de caisse concordent entre postes apres mise a jour.'
+      ELSE 'A MIGRER : executer migration_caisse_colonnes_9_13_17.sql. '
+        || 'Sans elle, les salaires et avances RH saisis sur un poste apparaissent '
+        || 'dans le journal de caisse des AUTRES postes.'
+    END
+  UNION ALL
+  SELECT 3, 'Detail des mouvements de caisse (4 colonnes)',
+    CASE WHEN (SELECT count(*) FROM colonne
+               WHERE column_name IN ('subCategory','description','employeeId','createdAt')) = 4
+      THEN 'OK' ELSE 'PARTIEL' END,
+    CASE WHEN (SELECT count(*) FROM colonne
+               WHERE column_name IN ('subCategory','description','employeeId','createdAt')) = 4
+      THEN 'Detail complet transmis entre postes.'
+      ELSE 'FACULTATIF : ces champs ne sont lus que par le module RH, qui reste local. '
+        || 'Aucune perte fonctionnelle. migration_caisse_colonnes_9_13_17.sql les ajoute.'
+    END
+  UNION ALL
+  SELECT 4, 'Tables synchronisees (24 attendues)',
+    CASE WHEN (SELECT liste FROM tables_absentes) IS NULL THEN 'OK' ELSE 'MANQUANT' END,
+    CASE WHEN (SELECT liste FROM tables_absentes) IS NULL
+      THEN 'Toutes les tables attendues sont presentes.'
+      ELSE 'BLOQUANT POUR CES TABLES : ' || (SELECT liste FROM tables_absentes)
+        || '. Comparer avec supabase_installation_complete_nouvelle_pharmacie.sql.'
+    END
+  UNION ALL
+  SELECT 5, 'Droits de lecture du role authenticated',
+    CASE WHEN (SELECT liste FROM sans_droits) IS NULL THEN 'OK' ELSE 'MANQUANT' END,
+    CASE WHEN (SELECT liste FROM sans_droits) IS NULL
+      THEN 'L''application peut lire toutes les tables.'
+      ELSE 'BLOQUANT : aucun droit sur ' || (SELECT liste FROM sans_droits)
+        || '. Accorder SELECT, INSERT, UPDATE, DELETE au role authenticated.'
+    END
+) AS resultat
+ORDER BY ordre;
 COMMIT;

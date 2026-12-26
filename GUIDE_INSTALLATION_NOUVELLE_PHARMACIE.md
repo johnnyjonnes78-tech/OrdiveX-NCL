@@ -4,6 +4,39 @@ Ce guide couvre la mise en place complète d'OrdiveX pour une nouvelle pharmacie
 de la création du projet Supabase jusqu'à la synchronisation vérifiée. Suivez les
 étapes dans l'ordre.
 
+## Migration 9.13.17 — fichier à exécuter sur les pharmacies existantes
+
+**Fichier à migrer : [`migration_caisse_colonnes_9_13_17.sql`](./migration_caisse_colonnes_9_13_17.sql)**
+
+Pour savoir si une pharmacie en a besoin, exécuter d'abord
+[`diagnostic_prerequis_9_13_17.sql`](./diagnostic_prerequis_9_13_17.sql) (lecture
+seule, aucune donnée consultée). Il rend cinq contrôles et nomme lui-même le
+script à exécuter.
+
+| Contrôle | Si `MANQUANT` ou `PARTIEL` | Gravité |
+|---|---|---|
+| Fonction de stock (`ordivex_stock_apply`) | `supabase_activer_stock_sans_blocage.sql` | **bloquant pour le stock** — prérequis antérieur à 9.13.17 |
+| `cashRegister.category` | `migration_caisse_colonnes_9_13_17.sql` | à corriger : sans elle, les salaires et avances RH saisis sur un poste apparaissent dans le journal de caisse des **autres** postes |
+| 4 colonnes de détail de caisse | `migration_caisse_colonnes_9_13_17.sql` | **facultatif** : champs lus uniquement par le module RH, qui reste local |
+| Une des 24 tables absente | comparer au fichier d'installation complet | **bloquant pour cette table** |
+| Droits du rôle `authenticated` | accorder `SELECT, INSERT, UPDATE, DELETE` | **bloquant** |
+
+La migration ne contient que des `ADD COLUMN IF NOT EXISTS` : aucune donnée
+modifiée ni supprimée, et elle est rejouable sans danger (vérifié par deux
+exécutions successives sur PostgreSQL dans `tests/prerequis-9-13-17.cjs`).
+
+**Après la migration**, sur chaque poste de la pharmacie :
+*Paramètres → Cloud & Sync → « Réparer l'envoi Cloud »*, pour que les mouvements
+de caisse **déjà enregistrés** repartent avec leurs champs complets. Sans ce
+clic, seuls les futurs mouvements en bénéficient.
+
+**Aucune migration n'est nécessaire pour les correctifs de synchronisation du
+stock de 9.13.17** (file d'envoi, marge d'horloge, identifiants, écritures
+locales) : ils sont entièrement côté client.
+
+Une pharmacie **neuve** n'a rien à migrer : le fichier d'installation complet
+contient déjà ces colonnes et se termine par ce même diagnostic.
+
 ## Quel script pour quelle pharmacie (décision du 20/12/2026)
 
 Exécuter d'abord `supabase_diagnostic_synchronisation_9_13_8.sql` (lecture seule) sur le projet, puis choisir selon le résultat :
@@ -22,7 +55,7 @@ Le mode `preparation` de `supabase_mise_a_jour_pharmacie_existante_9_13_8.sql` n
 |---|---|---|
 | Pharmacie déjà activée en 9.13.8 avec `controle_actif = true` et `fonction_stock_presente = true` | [migration_connexion_employes_9_13_9.sql](./migration_connexion_employes_9_13_9.sql) | Une exécution par projet. Les comptes, les postes inscrits et le stock sont conservés. |
 | Pharmacie sur une ancienne version ou en mode `preparation` | [supabase_mise_a_jour_pharmacie_existante_9_13_8.sql](./supabase_mise_a_jour_pharmacie_existante_9_13_8.sql) | Cette édition inclut la connexion des employés en 9.13.9. La préparation et l’activation restent distinctes. |
-| Projet neuf et vide | [supabase_installation_complete_nouvelle_pharmacie.sql](./supabase_installation_complete_nouvelle_pharmacie.sql) | Installe les tables et les colonnes nécessaires au stock. Le registre de postes est créé mais **volontairement non activé** (décision du 20/12/2026 : aucun poste ne doit jamais être bloqué) — `controle_actif` reste `false`. Continuer à l’étape 1. |
+| Projet neuf et vide | [supabase_installation_complete_nouvelle_pharmacie.sql](./supabase_installation_complete_nouvelle_pharmacie.sql) | Installe les tables, les colonnes et la fonction de synchronisation du stock. Le registre de postes est créé mais **volontairement non activé** (décision du 20/12/2026 : aucun poste ne doit jamais être bloqué) — `controle_actif` reste `false`. Continuer à l’étape 1. |
 
 **Les anciennes caisses 9.13.7 ne peuvent plus envoyer le stock une fois le contrôle 9.13.8 activé.** Tant qu’elles sont utilisées, conserver le mode `preparation` sur la pharmacie existante. Le fichier historique `supabase_schema.sql` contient des suppressions de tables. Ne jamais l’exécuter sur une pharmacie en activité.
 
@@ -124,7 +157,9 @@ compris les dettes déjà réglées localement.
 
 ## Étape 2 — Exécuter le schéma SQL
 
-Dans le SQL Editor du projet vide, exécuter **uniquement** `supabase_installation_complete_nouvelle_pharmacie.sql` en entier. Le script refuse un projet déjà installé et annule la transaction en cas d’erreur. Vérifier le résultat : zéro poste enregistré, `controle_actif = false`, `fonction_stock_presente = false` et `connexion_employes = false` (le registre reste inerte par défaut — aucun poste n'est bloqué). Poursuivre avec le client à jour.
+Dans le SQL Editor du projet vide, exécuter **uniquement** `supabase_installation_complete_nouvelle_pharmacie.sql` en entier. Le script refuse un projet déjà installé et annule la transaction en cas d’erreur. Vérifier le résultat : zéro poste enregistré, `controle_actif = false`, **`fonction_stock_presente = true`** et `connexion_employes = false` (le registre reste inerte — aucun poste n'est bloqué, mais la fonction de synchronisation du stock, elle, doit bien être présente). Poursuivre avec le client à jour.
+
+> Si `fonction_stock_presente` vaut `false`, la synchronisation s'arrêtera dès la première réception ou vente, et les ventes, patients et caisse cesseront aussi de partir : le client appelle `ordivex_stock_apply` sans vérifier son existence. Ré-exécuter le script sur un projet neuf, ou appliquer `migration_stock_9_13_8.sql` sur un projet déjà installé.
 
 ## Étape 3 — Activer la connexion anonyme
 

@@ -48,15 +48,13 @@ function catalogueExpiryFields(product, next) {
     </details>`;
 }
 
-async function renderProducts(container) {
-  UI.loading(container, 'Chargement des produits...');
-  
-  const {products, stock:stockData, lots:lotsAll} = await DB.readSnapshot(['products','stock','lots']);
-  const missing = StockLedger.unlinked(products, stockData, lotsAll).length;
-
+// Calculs partagés par le premier rendu et par le rafraîchissement doux.
+// Une seule source de vérité : sans cela, les deux chemins finissent par
+// afficher des KPI différents pour les mêmes données.
+function _buildProductsView(products, stockData, lotsAll) {
   const describe = StockLedger.stockIndex(stockData, lotsAll);
   let valAchat = 0, valVente = 0, rupture = 0, uninitialized = 0;
-  const enrichedProducts = products.map(p => {
+  const enriched = products.map(p => {
     const info = describe(p);
     if (p.status !== 'inactive') {
       const qty = info.currentStock ?? 0;
@@ -68,13 +66,24 @@ async function renderProducts(container) {
     return { ...p, _closestExpiry: info.nextLotExpiry, _matchesRupture: info.matchesRupture, _confirmedZero: info.confirmedZero,
       _uninitialized: info.uninitialized, _stockMismatch: info.stockMismatch || info.noLot, _held: info.blocked+info.recalled, _available: info.available };
   });
-  const profit = valVente - valAchat;
+  return { enriched, valAchat, valVente, profit: valVente - valAchat, rupture, uninitialized,
+    activeCount: products.filter(p => p.status !== 'inactive').length };
+}
+
+async function renderProducts(container) {
+  UI.loading(container, 'Chargement des produits...');
+
+  const {products, stock:stockData, lots:lotsAll} = await DB.readSnapshot(['products','stock','lots']);
+  const missing = StockLedger.unlinked(products, stockData, lotsAll).length;
+
+  const view = _buildProductsView(products, stockData, lotsAll);
+  const { enriched: enrichedProducts, valAchat, valVente, profit, rupture, uninitialized } = view;
 
   container.innerHTML = `
     <div class="page-header">
       <div>
         <h1 class="page-title">Catalogue Produits</h1>
-        <p class="page-subtitle">${products.filter(p => p.status !== 'inactive').length} produits référencés</p>
+        <p class="page-subtitle"><span id="prod-count">${view.activeCount}</span> produits référencés</p>
       </div>
       <div class="header-actions">
         ${Auth.can('products_import') ? `<button class="btn btn-secondary" onclick="showImportModal()"><i data-lucide="upload"></i> Importer</button>` : ''}
@@ -100,25 +109,25 @@ async function renderProducts(container) {
     <div class="kpi-grid" style="grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); margin-bottom: 16px;">
       ${Auth.can('products_view_purchase_price') ? `<div class="kpi-card">
         <div class="kpi-icon" style="background:rgba(46,134,193,0.1);color:#2E86C1"><i data-lucide="package"></i></div>
-        <div class="kpi-info"><div class="kpi-value">${UI.formatCurrency(valAchat)}</div><div class="kpi-label">Valeur Stock (Achat)</div></div>
+        <div class="kpi-info"><div class="kpi-value" id="prod-kpi-achat">${UI.formatCurrency(valAchat)}</div><div class="kpi-label">Valeur Stock (Achat)</div></div>
       </div>` : ''}
       <div class="kpi-card">
         <div class="kpi-icon" style="background:rgba(30,132,73,0.1);color:#1E8449"><i data-lucide="banknote"></i></div>
-        <div class="kpi-info"><div class="kpi-value">${UI.formatCurrency(valVente)}</div><div class="kpi-label">Valeur Stock (Vente)</div></div>
+        <div class="kpi-info"><div class="kpi-value" id="prod-kpi-vente">${UI.formatCurrency(valVente)}</div><div class="kpi-label">Valeur Stock (Vente)</div></div>
       </div>
       ${Auth.can('products_view_profit') ? `<div class="kpi-card">
         <div class="kpi-icon" style="background:rgba(142,68,173,0.1);color:#8E44AD"><i data-lucide="trending-up"></i></div>
-        <div class="kpi-info"><div class="kpi-value">${UI.formatCurrency(profit)}</div><div class="kpi-label">Profit Potentiel</div></div>
+        <div class="kpi-info"><div class="kpi-value" id="prod-kpi-profit">${UI.formatCurrency(profit)}</div><div class="kpi-label">Profit Potentiel</div></div>
       </div>` : ''}
       <button type="button" class="kpi-card" style="cursor:pointer;text-align:left"
         title="Stock enregistré à zéro"
         onclick="document.getElementById('prod-status').value='confirmed';filterProducts()">
-        <div class="kpi-icon" style="background:${rupture > 0 ? 'rgba(214,59,59,0.1)' : 'rgba(30,132,73,0.1)'};color:${rupture > 0 ? '#D63B3B' : '#1E8449'}"><i data-lucide="alert-circle"></i></div>
-        <div class="kpi-info"><div class="kpi-value" style="color:${rupture > 0 ? 'var(--danger)' : 'inherit'}">${rupture}</div><div class="kpi-label">Ruptures confirmées</div></div>
+        <div class="kpi-icon" id="prod-kpi-rupture-icon" style="background:${rupture > 0 ? 'rgba(214,59,59,0.1)' : 'rgba(30,132,73,0.1)'};color:${rupture > 0 ? '#D63B3B' : '#1E8449'}"><i data-lucide="alert-circle"></i></div>
+        <div class="kpi-info"><div class="kpi-value" id="prod-kpi-rupture" style="color:${rupture > 0 ? 'var(--danger)' : 'inherit'}">${rupture}</div><div class="kpi-label">Ruptures confirmées</div></div>
       </button>
       <button type="button" class="kpi-card" style="cursor:pointer;text-align:left"
         onclick="document.getElementById('prod-status').value='uninitialized';filterProducts()">
-        <div class="kpi-info"><div class="kpi-value">${uninitialized}</div><div class="kpi-label">Sans stock initial</div></div>
+        <div class="kpi-info"><div class="kpi-value" id="prod-kpi-uninit">${uninitialized}</div><div class="kpi-label">Sans stock initial</div></div>
       </button>
     </div>
 
@@ -188,7 +197,64 @@ async function renderProducts(container) {
   });
 }
 
-function filterProducts() {
+// Rafraîchissement doux du Catalogue Produits (appelé par la synchro).
+// Remplace le rendu complet de la page, qui écrasait innerHTML à chaque pull :
+// la frappe en cours dans la recherche, le scroll, la page de pagination et la
+// sélection multiple étaient perdus plusieurs fois par minute.
+// Ne touche ni l'en-tête, ni la barre de filtres (dont les listes déroulantes
+// portent le choix de l'utilisateur) — uniquement les compteurs et le tableau.
+window._softRefreshProducts = async function() {
+  // Une réparation de masse réécrit le stock par vagues : la relire en cours
+  // de route n'afficherait qu'un état transitoire.
+  if (window._bulkRepairInProgress) return;
+  if (!document.getElementById('prod-table-container')) return;
+
+  const {products, stock:stockData, lots:lotsAll} = await DB.readSnapshot(['products','stock','lots']);
+  // L'utilisateur a pu changer de page pendant la lecture.
+  if (!document.getElementById('prod-table-container')) return;
+
+  const view = _buildProductsView(products, stockData, lotsAll);
+  window._productsData = view.enriched;
+
+  const setText = (id, value) => {
+    const el = document.getElementById(id);
+    // Ne pas réécrire une valeur identique : évite de réveiller le compositeur
+    // du navigateur pour rien, et c'est le cas courant (un pull ne change
+    // presque jamais tous les compteurs).
+    if (el && el.textContent !== String(value)) el.textContent = value;
+  };
+  setText('prod-count', view.activeCount);
+  if (Auth.can('products_view_purchase_price')) setText('prod-kpi-achat', UI.formatCurrency(view.valAchat));
+  setText('prod-kpi-vente', UI.formatCurrency(view.valVente));
+  if (Auth.can('products_view_profit')) setText('prod-kpi-profit', UI.formatCurrency(view.profit));
+  setText('prod-kpi-uninit', view.uninitialized);
+  setText('prod-kpi-rupture', view.rupture);
+  // Mêmes seuils de couleur qu'au premier rendu.
+  const ruptureValue = document.getElementById('prod-kpi-rupture');
+  if (ruptureValue) ruptureValue.style.color = view.rupture > 0 ? 'var(--danger)' : 'inherit';
+  const ruptureIcon = document.getElementById('prod-kpi-rupture-icon');
+  if (ruptureIcon) {
+    ruptureIcon.style.background = view.rupture > 0 ? 'rgba(214,59,59,0.1)' : 'rgba(30,132,73,0.1)';
+    ruptureIcon.style.color = view.rupture > 0 ? '#D63B3B' : '#1E8449';
+  }
+
+  // Une fiche supprimée depuis un autre poste ne doit pas rester cochée :
+  // la barre d'actions groupées annoncerait un nombre faux et viserait un
+  // identifiant qui n'existe plus.
+  if (window._selectedProductIds?.size) {
+    const alive = new Set(view.enriched.map(p => p.id));
+    for (const id of [...window._selectedProductIds]) {
+      if (!alive.has(id)) window._selectedProductIds.delete(id);
+    }
+  }
+
+  filterProducts(true);
+};
+
+// keepPage : réservé au rafraîchissement doux. Une action de l'utilisateur
+// (recherche, filtre, tri) doit revenir page 1 ; une actualisation venue de la
+// synchro ne doit pas le téléporter hors de la page qu'il est en train de lire.
+function filterProducts(keepPage) {
   const search = (document.getElementById('prod-search')?.value || '').toLowerCase();
   const cat = document.getElementById('prod-cat')?.value || '';
   const form = document.getElementById('prod-form')?.value || '';
@@ -220,10 +286,10 @@ function filterProducts() {
     data.sort((a, b) => (b.name || '').localeCompare(a.name || ''));
   }
   
-  renderProductsTable(data);
+  renderProductsTable(data, keepPage);
 }
 
-function renderProductsTable(data) {
+function renderProductsTable(data, keepPage) {
   const container = document.getElementById('prod-table-container');
   if (!container) return;
 
@@ -232,7 +298,7 @@ function renderProductsTable(data) {
   window._filteredProducts = data;
   window._prodPage = window._prodPage || 1;
   if (data !== window._lastFilteredData) {
-    window._prodPage = 1;
+    if (!keepPage) window._prodPage = 1;
     window._lastFilteredData = data;
   }
 

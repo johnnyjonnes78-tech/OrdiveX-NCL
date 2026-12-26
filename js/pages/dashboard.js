@@ -24,7 +24,7 @@ async function renderDashboard(container) {
     if (Date.now() - _dashCache.ts < _dashCache.TTL) return;
 
     // Sinon, refresh silencieux en arrière-plan (pas de skeleton)
-    _refreshDashboard(container);
+    _refreshDashboard(container, true);
     return;
   }
 
@@ -33,7 +33,20 @@ async function renderDashboard(container) {
   await _refreshDashboard(container);
 }
 
-async function _refreshDashboard(container) {
+// Rafraîchissement doux appelé par la synchro. Sans lui, un pull passait par
+// Router.render() : le tableau de bord était repeint DEUX fois (une fois
+// depuis le cache, une fois par le refresh de fond), graphiques redessinés et
+// animation des KPI rejouée à chaque fois — d'où le clignotement.
+window._softRefreshDashboard = async function() {
+  const container = document.getElementById('app-content');
+  if (!container || window.Router?.currentPage !== 'dashboard') return;
+  await _refreshDashboard(container, true);
+};
+
+// background : actualisation venue de la synchro. Le DOM n'est alors réécrit
+// que si le rendu a réellement changé, et l'animation des KPI n'est pas
+// rejouée (elle n'a de sens qu'à l'ouverture de la page).
+async function _refreshDashboard(container, background) {
   try {
     const [stockAll, sales, saleItems, alerts, movements, allReturns, productCount] = await Promise.all([
       DB.dbGetAll('stock'),
@@ -296,16 +309,23 @@ async function _refreshDashboard(container) {
     };
 
     // ── SAUVEGARDER DANS LE CACHE MÉMOIRE ──
+    const previousHtml = _dashCache.html;
     _dashCache.html = html;
     _dashCache.chartData = chartData;
     _dashCache.ts = Date.now();
 
     // ── RENDRE (seulement si on est encore sur le dashboard) ──
     if (Router.currentPage === 'dashboard') {
+      // Rien n'a bougé depuis le dernier rendu : ne pas réécrire le DOM.
+      // C'est le cas courant d'un pull (le stock change sans que les
+      // indicateurs affichés changent). La condition sur childElementCount
+      // garantit qu'on ne laisse jamais une page vide sous prétexte que le
+      // HTML calculé est identique à celui du cache.
+      if (background && previousHtml === html && container.childElementCount > 0) return;
       container.innerHTML = html;
       _drawCharts(chartData);
       if (window.lucide) lucide.createIcons();
-      if (window._autoAnimateKPIValues) setTimeout(_autoAnimateKPIValues, 50);
+      if (!background && window._autoAnimateKPIValues) setTimeout(_autoAnimateKPIValues, 50);
     }
 
   } catch (err) {

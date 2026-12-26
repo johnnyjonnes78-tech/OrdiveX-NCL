@@ -214,6 +214,34 @@ function _generateStableDeviceId() {
 // de collision) — limitation documentée, pas un risque de collision.
 const ID_EPOCH_FLOOR = 1735689600000; // 2025-01-01T00:00:00Z
 
+// ── Marge d'horloge du pull incrémental ────────────────────────────────────
+// Le repère du pull delta est l'horloge LOCALE (pullSince = Date.now()), alors
+// que les "updatedAt" comparés sont écrits par l'horloge des AUTRES postes.
+// Avec l'ancienne marge d'une minute, un poste dont l'horloge retardait de
+// plus de 60 s voyait ses écritures passer définitivement sous le repère des
+// autres : la fiche partait bien vers Supabase, mais aucun autre poste ne la
+// lisait jamais — symptôme signalé en production (« A a créé le médicament,
+// B ne le voit pas, même avec une bonne connexion »). Aucune nouvelle
+// tentative n'est possible puisque la requête elle-même exclut la ligne.
+//
+// Avec des horodatages écrits par les postes eux-mêmes, aucun repère n'est à
+// l'abri d'une dérive arbitraire : la seule défense est que la marge dépasse
+// la dérive plausible. 24 h couvre une journée entière de décalage, y compris
+// une horloge remise à zéro en cours de journée. Le coût est borné et connu :
+// chaque pull incrémental relit les changements du dernier jour au lieu de la
+// dernière minute — négligeable face à un catalogue complet.
+//
+// La correction structurelle serait une colonne server_at remplie par le
+// serveur (now()), qui supprimerait toute confiance accordée aux horloges,
+// mais elle impose une migration de schéma sur chaque pharmacie.
+const _PULL_CLOCK_MARGIN_MS = 24 * 60 * 60 * 1000;
+
+// Stores dont la clé n'est pas un identifiant numérique partagé : 'settings'
+// est indexé par 'key', 'shifts' porte un identifiant texte fourni par l'app,
+// 'syncQueue' et 'sessions' ne quittent jamais l'appareil. Aucun identifiant
+// anti-collision ne doit leur être injecté (voir dbAdd).
+const _LOCAL_KEY_STORES = ['settings', 'syncQueue', 'sessions', 'shifts'];
+
 // Multi-onglets (F10) : le compteur anti-collision était une variable de
 // module — donc propre à CHAQUE ONGLET. Deux onglets du même appareil
 // partagent pourtant la même empreinte (même navigator.userAgent, même
@@ -326,6 +354,27 @@ function _reportIDBError(storeName, operation, err) {
     }
   }
   return type;
+}
+
+// Une écriture locale qui échoue DOIT remonter en erreur.
+// Historique : dbAdd/dbPut résolvaient avec null, si bien que l'appelant
+// continuait comme si l'enregistrement avait réussi — une vente, un mouvement
+// de caisse ou une ordonnance pouvait disparaître avant même d'entrer dans la
+// file de synchronisation, sans aucune trace. Plusieurs parties du code
+// avaient pourtant été écrites en attendant ce rejet et ne pouvaient jamais
+// s'exécuter : le réessai automatique des erreurs transitoires et l'alerte de
+// quota de js/utils/stability.js, ainsi que la garde sur la contrainte
+// d'unicité de l'instantané quotidien (js/pages/alerts-engine.js).
+// Le message porte le nom de l'erreur : ces gardes le testent (quota,
+// constraint, transaction).
+function _idbWriteError(storeName, operation, err) {
+  const type = _reportIDBError(storeName, operation, err);
+  const error = new Error(type + ' — écriture impossible (' + operation + ' sur ' + storeName + ')' +
+    (err && err.message ? ' : ' + err.message : ''));
+  error.name = type;
+  error.store = storeName;
+  error.operation = operation;
+  return error;
 }
 
 // ── Bannière de blocage IndexedDB (Lot 2 hardening — F29) ──
@@ -517,20 +566,33 @@ function _notifyUIChange(storeName) {
 }
 
 // Rafraîchissement silencieux : aucun flash visible pour l'utilisateur
+// Pages capables de se mettre à jour sans réécrire leur DOM. Router.render()
+// écrase innerHTML : sur un pull, cela coûtait le focus de la saisie en cours,
+// le scroll, la page de pagination et la sélection multiple — plusieurs fois
+// par minute sur les pages alimentées par le stock. Toute page ajoutée ici doit
+// exposer sa fonction et ne rafraîchir que ses compteurs et ses lignes.
+const _softRefreshers = {
+  stock: { fn: '_softRefreshStock', warn: 'Lecture du stock indisponible. Quantités non actualisées.' },
+  products: { fn: '_softRefreshProducts', warn: 'Lecture du catalogue indisponible. Fiches non actualisées.' },
+  dashboard: { fn: '_softRefreshDashboard', warn: 'Lecture du tableau de bord indisponible. Indicateurs non actualisés.' },
+};
+
 function _silentRefreshPage(page, storeNames) {
   try {
     const container = document.getElementById('app-content');
     if (!container || !window.Router?.routes?.[page]) return;
-    
-    // Si c'est la page stock, on ne rafraîchit que les données et le tableau pour éviter de perdre le focus/scroll
-    if (page === 'stock' && typeof window._softRefreshStock === 'function') {
-      window._softRefreshStock().catch(error => {
-        console.error('[Stock] Actualisation impossible', error);
-        UI.toast('Lecture du stock indisponible. Quantités non actualisées.', 'warning', 7000);
+
+    // Rafraîchissement ciblé quand la page en est capable : aucune réécriture
+    // du DOM, donc aucun clignotement ni perte d'état.
+    const soft = _softRefreshers[page];
+    if (soft && typeof window[soft.fn] === 'function') {
+      Promise.resolve(window[soft.fn]()).catch(error => {
+        console.error('[Sync] Actualisation ciblée impossible (' + page + ')', error);
+        window.UI?.toast?.(soft.warn, 'warning', 7000);
       });
       return;
     }
-    
+
     // Empêcher le scroll reset et le flash pour les autres pages
     const scrollY = container.scrollTop || 0;
     const scrollX = container.scrollLeft || 0;
@@ -1533,6 +1595,23 @@ async function dbAdd(storeName, data) {
   }
   if (['stock', 'lots', 'movements'].includes(storeName)) throw new Error('Utilisez une transaction de stock.');
   _checkWritePermission(storeName, 'add');
+
+  // ── Identifiant résistant aux collisions entre appareils ──────────────
+  // Sans cela, l'id vient du compteur autoIncrement d'IndexedDB, qui est
+  // PROPRE À CHAQUE APPAREIL : deux caisses hors-ligne créant chacune un
+  // mouvement de caisse obtiennent le même id, et l'envoi par
+  // upsert(onConflict:'id') fait que l'une écrase l'autre côté serveur, sans
+  // erreur ni trace. Concerne cashRegister, patients, prescriptions,
+  // insurancePayments, purchaseOrders, prep_transfers, alerts…
+  // (products/lots/stock/movements passent par StockLedger.id(), déjà tiré au
+  // hasard sur 51 bits ; sales et invoices appelaient déjà le générateur.)
+  // Les anciennes lignes gardent leurs petits identifiants séquentiels et ne
+  // peuvent pas entrer en collision avec ceux-ci, bien plus grands — c'est la
+  // garantie d'ID_EPOCH_FLOOR.
+  if (data.id == null && !_LOCAL_KEY_STORES.includes(storeName)) {
+    data = { ...data, id: await _generateSyncSafeId() };
+  }
+
   if (storeName === 'users') invalidateLoginBackup();
   _invalidateCache(storeName);
   return new Promise((resolve, reject) => {
@@ -1557,11 +1636,10 @@ async function dbAdd(storeName, data) {
         }
         _notifyUIChange(storeName);
       };
-      req.onerror = () => { _reportIDBError(storeName, 'add', req.error); resolve(null); };
-      tx.onerror = () => { _reportIDBError(storeName, 'add(tx)', tx.error); resolve(null); };
+      req.onerror = () => reject(_idbWriteError(storeName, 'add', req.error));
+      tx.onerror = () => reject(_idbWriteError(storeName, 'add(transaction)', tx.error));
     } catch (e) {
-      _reportIDBError(storeName, 'add(exception)', e);
-      resolve(null);
+      reject(_idbWriteError(storeName, 'add(exception)', e));
     }
   });
 }
@@ -1608,11 +1686,10 @@ async function dbPut(storeName, data) {
         }
         _notifyUIChange(storeName);
       };
-      req.onerror = () => { _reportIDBError(storeName, 'put', req.error); resolve(null); };
-      tx.onabort = () => { _reportIDBError(storeName, 'put(tx)', tx.error); resolve(null); };
+      req.onerror = () => reject(_idbWriteError(storeName, 'put', req.error));
+      tx.onabort = () => reject(_idbWriteError(storeName, 'put(transaction)', tx.error));
     } catch (e) {
-      _reportIDBError(storeName, 'put(exception)', e);
-      resolve(null);
+      reject(_idbWriteError(storeName, 'put(exception)', e));
     }
   });
 }
@@ -2165,6 +2242,70 @@ function _withTimeout(supabaseQuery, ms) {
 // PHASE 9 — SYNC FURTIVE INDICATOR
 // Petit indicateur visuel discret dans la topbar pendant la sync
 // ═══════════════════════════════════════════════════════════════════
+// ── Indicateur permanent des écritures de stock bloquées ───────────────────
+// Une opération que le serveur refuse à juste titre (deux caisses ayant vendu
+// hors ligne plus que le stock disponible, par exemple) reste en file, intacte,
+// mais sans que personne ne soit prévenu : il fallait aller la chercher dans
+// Paramètres → Contrôler le stock. Ce bandeau transforme ce blocage muet en
+// action visible.
+//
+// Seuil : plus de 24 h d'attente ET poste en ligne. La condition « en ligne »
+// est essentielle — une pharmacie fermée le week-end, ou travaillant hors ligne
+// toute la journée, a normalement des écritures en attente : ce n'est pas une
+// anomalie. En revanche, être en ligne et n'avoir toujours rien envoyé après
+// 24 h, alors que le filet de secours repasse toutes les 45 s, signale un
+// blocage réel.
+const _PENDING_BANNER_HOURS = 24;
+
+async function refreshPendingBanner() {
+  const el = document.getElementById('pending-stock-banner');
+  if (!el) return null;
+  let info = null;
+  try { info = await StockSync.pendingAlert(); } catch (e) { return null; }
+
+  const enLigne = window.NM ? window.NM.isOnline() : navigator.onLine;
+  const bloque = !!info && enLigne && info.ageHours !== null &&
+    info.ageHours >= _PENDING_BANNER_HOURS;
+
+  if (!bloque) {
+    el.style.display = 'none';
+    el.textContent = '';
+    return info;
+  }
+
+  const jours = Math.floor(info.ageHours / 24);
+  const duree = jours >= 1 ? (jours === 1 ? 'un jour' : jours + ' jours') : info.ageHours + ' heures';
+  const quoi = info.count === 1 ? '1 écriture de stock attend' : info.count + ' écritures de stock attendent';
+  const produits = info.productCount === 1 ? '1 produit concerné' : info.productCount + ' produits concernés';
+
+  el.style.cssText = 'display:block;margin:0 0 12px;padding:12px 16px;border-left:4px solid var(--danger,#D63B3B);' +
+    'background:rgba(214,59,59,0.08);color:var(--text,inherit);font-size:.9rem;line-height:1.45;';
+  el.textContent = '';
+
+  const titre = document.createElement('strong');
+  titre.textContent = quoi + ' depuis ' + duree + ' — ' + produits + '.';
+  el.appendChild(titre);
+  el.appendChild(document.createElement('br'));
+
+  const detail = document.createElement('span');
+  detail.textContent = info.refused
+    ? 'Le serveur a refusé l’envoi. Les quantités sont conservées sur cette caisse : ne les ressaisissez pas.'
+    : 'Les quantités sont conservées sur cette caisse : ne les ressaisissez pas.';
+  el.appendChild(detail);
+  el.appendChild(document.createElement('br'));
+
+  const action = document.createElement('a');
+  action.href = '#';
+  action.textContent = 'Ouvrir « Contrôler le stock de cette caisse »';
+  action.style.cssText = 'color:var(--danger,#D63B3B);font-weight:600;';
+  action.onclick = event => {
+    event.preventDefault();
+    if (window.navigatePage) window.navigatePage('settings');
+  };
+  el.appendChild(action);
+  return info;
+}
+
 function _showSyncIndicator(active) {
   let el = document.getElementById('furtive-sync-indicator');
   if (active) {
@@ -2254,8 +2395,27 @@ async function _internalSyncToSupabase(isManual = false) {
       return false;
     }
     await _checkSyncAccess(sb);
-    totalPendingCount = await StockSync.flush(sb, isManual === true);
-    _hasMorePending = totalPendingCount === 100;
+    // Une file de stock bloquée ne doit plus emporter tout l'envoi avec elle.
+    // Avant, la moindre opération de stock en échec sortait d'ici par
+    // exception : les ventes, les patients, les ordonnances et les réglages
+    // — qui n'ont aucun lien avec le stock — n'étaient jamais envoyés non
+    // plus, et restaient indéfiniment sur la caisse d'origine. Seule une
+    // coupure réseau justifie d'arrêter là (les autres tables échoueraient
+    // de toute façon) ; une fonction absente, un poste refusé ou un conflit
+    // de fiche laissent le reste de la synchronisation se faire.
+    // Le refus reste signalé, mais il est relancé À LA FIN (voir plus bas),
+    // une fois les autres tables réellement envoyées. queue.js s'appuie sur
+    // cette exception pour ne pas épuiser les tentatives des autres tables.
+    let stockFailure = null;
+    try {
+      totalPendingCount = await StockSync.flush(sb, isManual === true);
+      _hasMorePending = totalPendingCount === 100;
+    } catch (stockErr) {
+      if (stockErr?.stockOffline || stockErr?.message === 'network_offline') throw stockErr;
+      partial = true;
+      stockFailure = stockErr;
+      console.warn('[Flash] File de stock en attente, envoi des autres tables poursuivi :', stockErr?.message || stockErr);
+    }
 
     // Propager les suppressions en attente AVANT les upserts, pour minimiser
     // la fenêtre pendant laquelle un pull pourrait encore résurrecter un
@@ -2319,8 +2479,22 @@ async function _internalSyncToSupabase(isManual = false) {
     // existant plus bas (colMatch) réapprend et cache cette même exclusion
     // dynamiquement — comportement identique à avant pour cette pharmacie
     // précise, jusqu'à exécution du script.
+    // cashRegister n'est PLUS listée ici (9.13.17). Les six colonnes y
+    // figuraient alors que le schéma les possède ou vient de les recevoir :
+    //   - 'updatedAt' existe depuis toujours (CREATE TABLE d'origine). Le
+    //     retirer de chaque envoi était le plus grave : le pull incrémental
+    //     filtre sur .gte('updatedAt', …), donc un mouvement de caisse poussé
+    //     sans updatedAt n'était JAMAIS renvoyé aux autres postes par un pull
+    //     automatique — il n'arrivait qu'au prix d'un pull manuel. Sur toutes
+    //     les pharmacies. La protection de db.js plus bas ne couvre que les
+    //     tables de stock, et cashRegister n'en est pas une.
+    //   - 'category' est créée par le script d'installation.
+    //   - 'subCategory', 'description', 'employeeId', 'createdAt' sont
+    //     ajoutées par migration_caisse_colonnes_9_13_17.sql.
+    // Sur une pharmacie qui n'a pas encore exécuté la migration, le mécanisme
+    // d'auto-apprentissage (colMatch, plus bas) réapprend l'exclusion et la
+    // met en cache : dégradation identique à avant, une seule fois.
     var _knownBadCols = {
-      cashRegister: ['category', 'subCategory', 'description', 'employeeId', 'createdAt', 'updatedAt'],
       // 'coverage'/'refPerson' NE sont plus ici : remappés vers
       // 'coveragePercent'/'referent' juste avant l'envoi (voir plus bas),
       // au lieu d'être silencieusement supprimés — ces deux champs
@@ -2329,9 +2503,39 @@ async function _internalSyncToSupabase(isManual = false) {
       insurancePayments: ['_updatedAt', '_localOnly']
     };
     var _colCache = {};
-    try { 
+    try {
       _colCache = JSON.parse(localStorage.getItem('pharma_bad_columns') || '{}');
+
+      // ── Le cache appris est lié à la version de l'application ───────────
+      // Il était jusqu'ici DÉFINITIF PAR APPAREIL : un poste ayant appris à
+      // refuser une colonne continuait de l'amputer pour toujours, pendant
+      // qu'un poste installé plus tard l'envoyait — même pharmacie, deux
+      // comportements, aucune alerte. C'est précisément ce qui est arrivé à
+      // cashRegister.updatedAt, et cela se serait reproduit à chaque colonne
+      // ajoutée au schéma par la suite.
+      //
+      // Une correction de schéma s'accompagne toujours d'un changement de
+      // version (sw.js, version.json et index.html bumpés ensemble) : le
+      // changement de version est donc le signal fiable que ce qu'un poste a
+      // appris n'est peut-être plus vrai. On repart alors d'une page blanche,
+      // une seule fois par mise à jour.
+      //
+      // Coût borné et mesuré : chaque poste réapprend une fois les colonnes
+      // réellement absentes, soit une erreur par colonne et par table, dans la
+      // limite des 10 réessais déjà prévus par cycle (voir maxRetries plus
+      // bas). C'est l'inverse d'un re-test périodique, qui ramènerait la
+      // rafale de requêtes que ce cache sert justement à éteindre.
+      const _appVersion = String(window.APP_VERSION || '');
+      if (_appVersion && localStorage.getItem('pharma_bad_columns_version') !== _appVersion) {
+        _colCache = {};
+        localStorage.setItem('pharma_bad_columns', '{}');
+        localStorage.setItem('pharma_bad_columns_version', _appVersion);
+        console.log('[Flash] Version ' + _appVersion + ' — cache des colonnes refusées réinitialisé');
+      }
+
       // Redécouvrir une seule fois les colonnes ajoutées par la migration.
+      // Conservé pour les postes dont window.APP_VERSION n'est pas disponible
+      // (la réinitialisation par version ci-dessus couvre tous les autres).
       if (!localStorage.getItem('pharma_stock_schema_9_13_8')) {
         const changes = {
           stock: ['lastMovementId'],
@@ -2344,6 +2548,20 @@ async function _internalSyncToSupabase(isManual = false) {
         }
         localStorage.setItem('pharma_bad_columns', JSON.stringify(_colCache));
         localStorage.setItem('pharma_stock_schema_9_13_8','1');
+      }
+      // 9.13.17 — Les postes déjà en service ont APPRIS ces exclusions et les
+      // gardent en cache indéfiniment : retirer la liste en dur ne suffit pas,
+      // il faut aussi purger ce qu'ils ont appris. Sans cela, un poste installé
+      // avant la migration continuerait d'amputer ses mouvements de caisse
+      // alors qu'un poste neuf les enverrait complets — même pharmacie, deux
+      // comportements. Fait une seule fois par poste.
+      if (!localStorage.getItem('pharma_caisse_schema_9_13_17')) {
+        if (Array.isArray(_colCache.cashRegister)) {
+          const rendues = ['category','subCategory','description','employeeId','createdAt','updatedAt'];
+          _colCache.cashRegister = _colCache.cashRegister.filter(col => !rendues.includes(col));
+        }
+        localStorage.setItem('pharma_bad_columns', JSON.stringify(_colCache));
+        localStorage.setItem('pharma_caisse_schema_9_13_17','1');
       }
     } catch (e) { }
     // Fusionner le hardcodé avec le cache dynamique
@@ -2695,6 +2913,11 @@ async function _internalSyncToSupabase(isManual = false) {
 
     // Tracking désactivé — table push_tracking non présente dans Supabase client
     // (supprimé pour éviter les erreurs silencieuses en prod)
+
+    // Les autres tables sont parties ; le blocage du stock peut maintenant
+    // être signalé sans avoir rien empêché. L'appelant (queue.js, NM) garde
+    // ainsi un refus explicite à afficher et à reprendre.
+    if (stockFailure) throw stockFailure;
     return !partial && !_hasMorePending;
   } catch (globalError) {
     const errStr = String(globalError?.message || globalError || '');
@@ -2711,6 +2934,10 @@ async function _internalSyncToSupabase(isManual = false) {
   } finally {
     _syncInProgress = false;
     _showSyncIndicator(false);
+    // Réévaluer après CHAQUE cycle : c'est le seul moment où l'on sait si la
+    // file s'est vidée ou si elle reste bloquée. Ne doit jamais faire échouer
+    // la synchronisation elle-même.
+    refreshPendingBanner().catch(() => {});
     if (_hasMorePending) {
       if (window.NM && typeof window.NM.requestSync === 'function') {
         window.NM.requestSync();
@@ -3011,7 +3238,7 @@ async function _internalPullFromSupabase(isManual = false, onProgress = null) {
                 const data = [];
                 for (let offset = 0; ; offset += 500) {
                   const fetchPage = col => {
-                    let query = sb.from(tn).select('*').gte(col, Math.max(0, pullSince - 60000))
+                    let query = sb.from(tn).select('*').gte(col, Math.max(0, pullSince - _PULL_CLOCK_MARGIN_MS))
                       .order(col, { ascending: true });
                     if (StockSync.protects(sn)) query = query.order('id', { ascending: true });
                     return _withTimeout(query.range(offset, offset + 499));
@@ -4047,7 +4274,7 @@ async function checkStorageHealth() {
   }
 }
 
-const _DBExports = { initDB, configureSupabase, loginUsers, completeEmployeeLogin, endEmployeeAccess, terminalStatus, readSnapshot, dbAdd, dbPut, dbBulkPut, dbTransactionBulk, dbGet, dbGetAll, dbGetRecent, dbGetByKey, dbSearchProducts, dbCountProducts, dbDelete, dbCount, dbStockValue, writeAudit, seedDemoData, syncToSupabase, pullFromSupabase, _internalSyncToSupabase, _internalPullFromSupabase, resetSupabaseClient, forceSyncAll, trackInstallation, getSupabaseClient, STORES, AppState, doBackup, startAutoBackup, startAutoPull, autoBackupToStorage, restoreFromBackup, _recoverUsersFromLocalBackup, _generateSyncSafeId, detectOrphanSales, checkStorageHealth };
+const _DBExports = { initDB, configureSupabase, loginUsers, completeEmployeeLogin, endEmployeeAccess, terminalStatus, readSnapshot, dbAdd, dbPut, dbBulkPut, dbTransactionBulk, dbGet, dbGetAll, dbGetRecent, dbGetByKey, dbSearchProducts, dbCountProducts, dbDelete, dbCount, dbStockValue, writeAudit, seedDemoData, syncToSupabase, pullFromSupabase, _internalSyncToSupabase, _internalPullFromSupabase, resetSupabaseClient, forceSyncAll, trackInstallation, getSupabaseClient, STORES, AppState, doBackup, startAutoBackup, startAutoPull, autoBackupToStorage, restoreFromBackup, _recoverUsersFromLocalBackup, _generateSyncSafeId, detectOrphanSales, checkStorageHealth, refreshPendingBanner };
 Object.defineProperty(_DBExports, '_isPulling', { get: () => _isPulling });
 Object.defineProperty(_DBExports, '_isSystemOp', { get: () => _isSystemOp, set: (v) => { _isSystemOp = !!v; } });
 // Lot 6 hardening : expose la dernière erreur IndexedDB classifiée (voir

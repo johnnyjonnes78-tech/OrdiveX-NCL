@@ -22,6 +22,18 @@ if (process.argv.includes('--queue')) {
   scripts.splice(3,scripts.length-3,'js/auth.js','js/pages/settings.js','js/pages/onboarding.js','tests/employee-browser.js');
 } else if (process.argv.includes('--repair')) {
   scripts.splice(3,scripts.length-3,'js/stock-repair.js','js/ui.js','tests/stock-repair.js');
+} else if (process.argv.includes('--propagation')) {
+  scripts.splice(3,scripts.length-3,'tests/propagation-stock.js');
+} else if (process.argv.includes('--banner')) {
+  scripts.splice(3,scripts.length-3,'tests/pending-banner.js');
+} else if (process.argv.includes('--nolost')) {
+  scripts.splice(3,scripts.length-3,'tests/no-data-loss.js');
+} else if (process.argv.includes('--cadence')) {
+  scripts.splice(3,scripts.length-3,'js/utils/queue.js','js/utils/network-manager.js','tests/sync-cadence.js');
+} else if (process.argv.includes('--flush')) {
+  scripts.splice(3,scripts.length-3,'js/utils/queue.js','tests/stock-flush.js');
+} else if (process.argv.includes('--refresh')) {
+  scripts.splice(3,scripts.length-3,'js/pages/products.js','js/pages/dashboard.js','tests/refresh-ui.js');
 } else if (process.argv.includes('--bulkfix')) {
   scripts.splice(3,scripts.length-3,'js/stock-bulk-fix.js','tests/stock-bulk-fix.js');
 } else if (crash) scripts.push('tests/stock-restore-crash.js');

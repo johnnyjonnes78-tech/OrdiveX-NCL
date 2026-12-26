@@ -137,6 +137,13 @@
       // Backoff exponentiel : 2s → 5s → 10s → 20s → 30s → 60s → 120s → 300s
       this._backoffDelays = [2000, 5000, 10000, 20000, 30000, 60000, 120000, 300000];
 
+      // Cadence du filet de secours. BUSY tant qu'il reste des écritures à
+      // propager (assez court pour qu'un poste en retard rattrape vite, assez
+      // long pour ne pas saturer une mauvaise connexion), IDLE une fois tout
+      // confirmé — c'est l'ancienne cadence unique de 5 minutes.
+      this.FALLBACK_BUSY_MS = 45 * 1000;
+      this.FALLBACK_IDLE_MS = 5 * 60 * 1000;
+
       // Liaison avec les événements OS réseau
       window.addEventListener('online',  () => this._onOsOnline());
       window.addEventListener('offline', () => this._onOsOffline());
@@ -166,17 +173,51 @@
       // Démarrage initial : laisser le temps à db.js de s'initialiser proprement
       setTimeout(() => this._startup(), 3000);
 
-      // Auto-pull périodique toutes les 5 minutes s'il est en ligne
-      setInterval(() => {
-        if (this.isOnline()) {
-          this.requestPull();
-          console.log('[NM] ⬇️ Pull automatique périodique déclenché');
-        }
-      }, 5 * 60 * 1000);
+      // Filet de secours adaptatif (voir _scheduleFallbackSync).
+      this._fallbackTimer = null;
+      this._scheduleFallbackSync(this.FALLBACK_IDLE_MS);
 
 
 
       console.log('[NM] Central Network Manager initialisé');
+    }
+
+    // ── Filet de secours ──────────────────────────────────────────────────────
+    //
+    // Le temps réel (websocket Supabase) est le chemin rapide : une écriture
+    // sur un poste arrive sur l'autre en quelques secondes. Mais c'est
+    // justement lui qui tombe en premier sur une mauvaise connexion, et il ne
+    // restait alors qu'un pull toutes les 5 minutes — d'où des quantités qui
+    // mettaient très longtemps à se propager, voire jamais tant que la file
+    // restait bloquée.
+    //
+    // Tant qu'il reste du travail en attente, on repasse donc rapidement ET on
+    // relance l'envoi ; une fois la file vide, on relâche la cadence pour ne
+    // pas consommer la connexion pour rien. Une coupure n'est pas concernée :
+    // requestPull sort immédiatement en OFFLINE/RETRYING, où le backoff dédié
+    // garde la main.
+    _scheduleFallbackSync(delay) {
+      clearTimeout(this._fallbackTimer);
+      this._fallbackTimer = setTimeout(async () => {
+        let next = this.FALLBACK_IDLE_MS;
+        try {
+          if (this.isOnline()) {
+            // countPending compte les écritures en attente ET les tickets de
+            // stock encore non confirmés.
+            const pending = await Promise.resolve(
+              window.OperationQueue?.countPending?.() ?? 0
+            ).catch(() => 0);
+            next = pending > 0 ? this.FALLBACK_BUSY_MS : this.FALLBACK_IDLE_MS;
+            this.requestPull();
+            if (pending > 0 && typeof this.requestSync === 'function') this.requestSync();
+          }
+        } catch (e) {
+          // Le filet de secours ne doit jamais s'arrêter sur une erreur :
+          // c'est précisément lui qui rattrape les situations dégradées.
+          console.warn('[NM] Filet de secours :', e?.message || e);
+        }
+        this._scheduleFallbackSync(next);
+      }, delay);
     }
 
     // ── État ──────────────────────────────────────────────────────────────────
